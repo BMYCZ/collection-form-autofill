@@ -926,7 +926,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 LEARNED_LABELS_FILE = os.path.join(APP_DIR, "learned_labels.txt")   # 学习到的标签记忆
@@ -1825,12 +1825,29 @@ def distance(point_a: tuple, point_b: tuple) -> float:
 
 
 def contains_placeholder(word: str) -> bool:
-    """判断一个 OCR 词是否属于输入框占位文字。"""
+    """
+    判断一个 OCR 词/整行是否属于输入框占位文字。
+
+    注意：「请」单独一个字不能按“包含”算——表单标签里常有「申请」（灯架证申请人…），
+    一旦按包含判定，整行标签会被当成占位文字，行级精确匹配就永远轮不到它。
+    实测这一条让“身份证号”这一行彻底定不了位。所以「请」只在**词首**且后面
+    紧跟输入类动词时才算占位提示。
+    """
     normalized = cached_norm(word)
     if not normalized:
         return False
     for placeholder in PLACEHOLDER_WORDS:
-        if cached_norm(placeholder) in normalized:
+        key = cached_norm(placeholder)
+        if not key:
+            continue
+        if key == "请":
+            if normalized.startswith("请") and any(
+                    hint in normalized for hint in ("输入", "填写", "选择", "录入")):
+                return True
+            continue
+        # 其余提示语只在词首成立：「填写身份证上的姓名」是提示，
+        # 「申请人身份证号」是标签，不能用包含关系判断。
+        if normalized.startswith(key):
             return True
     return False
 
@@ -2668,7 +2685,6 @@ def match_exact(word: str, candidates, relaxed: bool = False, max_diff: int = No
     normalized_word = cached_norm(word)
     if not normalized_word:
         return False
-    word_is_latin = _is_latin_only(normalized_word)
     word_length = len(normalized_word)
     if max_diff is None:
         max_diff = 10 if relaxed else 2
@@ -4600,7 +4616,7 @@ def locate_fields_structured(values: dict, learned: dict):
             else:
                 fields, _rows = cdp_locate_fields(values, learned, get_active_window_title())
         except Exception as exc:                    # noqa: BLE001
-            _console_debug("结构化定位后端 {} 异常：%r" % (backend, exc))
+            _console_debug("结构化定位后端 {} 异常：{!r}".format(backend, exc))
             continue
         if fields and all(field in fields for field in active):
             return fields, backend
@@ -5839,19 +5855,20 @@ def process_once(values: dict, offset_xy: int, dup_dist: int, learned: dict, ord
     # 先试结构化后端：UIA 能读到控件名称和精确矩形时，一步就能把“哪个框是哪个字段”确定下来，
     # 既不用猜标签、也不用估偏移，是所有方式里最稳的。读不到再走下面的 OCR 几何法。
     try:
-        fields, backend = locate_fields_structured(values, learned)
+        struct_fields, backend = locate_fields_structured(values, learned)
     except Exception as exc:                    # noqa: BLE001
         _console_debug("结构化定位失败，改用 OCR：%r" % (exc,))
-        fields, backend = {}, ""
-    if fields and all(field in fields for field in active):
+        struct_fields, backend = {}, ""
+    if struct_fields and all(field in struct_fields for field in active):
         log_ok("字段定位成功（{} 结构化读取，{} 个字段）：{}".format(
-            backend.upper(), len(fields),
+            backend.upper(), len(struct_fields),
             "、".join(FIELD_TITLE[field] for field in active)))
-        return _fill_located_fields(fields, values, order, boxes_baseline=len(fields))
-    if fields:
+        return _fill_located_fields(struct_fields, values, order,
+                                    boxes_baseline=len(struct_fields))
+    if struct_fields:
         # 只读到一部分：把读到的字段并进 OCR 结果，剩下的交给 OCR 补齐，
         # 比整轮丢掉重来更省时间，也避免“明明读到两个还全部重试”的浪费。
-        log("  结构化只读到 {} 个字段，其余交给 OCR 光学识别补齐。".format(len(fields)))
+        log("  结构化只读到 {} 个字段，其余交给 OCR 光学识别补齐。".format(len(struct_fields)))
     ocr_items = ocr_screen()
     if not ocr_items:
         return False, set()
@@ -5876,7 +5893,7 @@ def process_once(values: dict, offset_xy: int, dup_dist: int, learned: dict, ord
                 len(extra), "、".join(FIELD_TITLE[f] for f in extra)))
             for name, (row, label) in extra.items():
                 width, height = int(row["w"]), int(row["h"])
-                structured[name] = {
+                struct_fields[name] = {
                     "label": {"text": label["text"], "x": int(row["x"]),
                               "y": max(int(row["y"]) - 24, 0), "w": width, "h": 22,
                               "conf": label.get("conf", 0)},
@@ -5887,7 +5904,7 @@ def process_once(values: dict, offset_xy: int, dup_dist: int, learned: dict, ord
                 # 控件对象本身仍然有效，登记上去（用）—— 填完后可以直接读值做精确回读
                 _UIA_SNAPSHOT.append(row)
     # 结构化读取拿到的字段比 OCR 估算更准，OCR 同名字段一律让位
-    for name, info in (structured or {}).items():
+    for name, info in (struct_fields or {}).items():
         fields[name] = info
     missing = [FIELD_TITLE[f] for f in active if f not in fields]
     if missing:
@@ -5906,7 +5923,7 @@ def _fill_located_fields(fields: dict, values: dict, order, boxes_baseline: int)
             log("  截图路径与运行日志在同一目录。")
     _LAST_FIELD_BOXES.clear()
     _LAST_FIELD_BOXES.update({name: info["box"] for name, info in fields.items()})
-    filled = fill_fields(fields, values, order, boxes_baseline=len(detected))
+    filled = fill_fields(fields, values, order, boxes_baseline=boxes_baseline)
     return True, filled
 
 
@@ -6057,7 +6074,7 @@ def main() -> int:
         print("  --cli  命令行模式，需要可用的控制台窗口")
         return 0
 
-    log_path = init_log_file()
+    init_log_file()
 
     if force_gui or not force_cli:
         # 图形界面模式：不需要控制台，也就不会被“无法创建控制台”卡住

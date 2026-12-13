@@ -59,6 +59,7 @@ pyinstaller --noconfirm --clean --onefile --windowed `
 | 启动报 `No module named 'pygetwindow._pygetwindow_win'` | 平台分支被裁 | 加 `--collect-submodules pygetwindow` |
 | 杀软报毒 | PyInstaller 引导程序特征 | 关闭 UPX、提交误报、或直接给源码 |
 | 打开后扫描不到界面文字 | 目标机没装 Tesseract | 装 Tesseract 并勾选 `Chinese Simplified` |
+| 日志说“定位成功”，但鼠标没动、一个框都没填上 | 进程处于低完整性级别（沙箱、受限账户、部分安全软件），Windows 会静默丢弃它发出的鼠标键盘事件 | 换普通账户运行；或右键 exe 选“以管理员身份运行”。同一份源码用 `python auto_fill.py` 能填、打包后的 exe 不能填，基本都是这一条 |
 
 ## 发布压缩包
 

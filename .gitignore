@@ -26,6 +26,8 @@ page_profile.json
 debug.log
 err_gui.txt
 out_gui.txt
+识别截图.png
+autofill_console.log
 
 # ---- 编辑器 / 系统 ----
 .vscode/

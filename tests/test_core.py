@@ -244,12 +244,73 @@ def test_structured_locator():
     check("占位提示也能判成字段",
           af.classify_control_name("请输入真实姓名（与证件一致）", learned) == "realname")
 
+    # 占位文字判定不能只看“包含”：标签里的“申请”含一个“请”字，一旦按包含判定，
+    # 整行“灯架证申请人身份证号”就会被当成占位提示，行级精确匹配永远轮不到它，
+    # 身份证号字段也就永远定位失败（实测踩过）。
+    check("带「申请」的标签不算占位文字",
+          not af.contains_placeholder("灯架证申请人身份证号"))
+    check("词首提示语仍算占位文字", af.contains_placeholder("请输入真实姓名"))
+    check("提示语出现在词中不算占位文字",
+          not af.contains_placeholder("申请人输入信息"))
+
     # WebSocket 帧：组包与解包必须能对回去（CDP 后端全靠它）
     payload = ("中文".encode("utf-8")) * 40
     frames, rest = af._ws_unframe(af._ws_frame(payload, opcode=1))
     check("WebSocket 帧可解包",
           len(frames) == 1 and frames[0][0] == 1 and frames[0][1] == payload, len(frames))
     check("帧尾无残留", rest == b"", len(rest))
+
+
+def test_process_once_fallback_merge():
+    """结构化只读到一部分时，必须能把读到的字段并进 OCR 结果，并正常交给填写。
+
+    这段逻辑曾经把变量名写成 `structured[...]`（未定义），而它只在“结构化读不全、
+    退回 OCR 几何法”这条分支上才会执行，所以单测和完整结构化实测都没碰到；
+    直到把 exe 放回真实页面跑，日志里连续出现 “name 'structured' is not defined”
+    才暴露出来。这里用假后端把那条分支钉住。
+    """
+    names = ("locate_fields_structured", "ocr_screen", "detect_input_boxes",
+             "locate_fields", "_fill_located_fields", "_UIA_ROWS", "_UIA_SNAPSHOT")
+    saved = {name: getattr(af, name) for name in names}
+    seen = {}
+
+    def fake_struct(values, learned):
+        return {"qq": {"label": {"text": "QQ号", "x": 10, "y": 10, "w": 80, "h": 26,
+                                 "conf": 90},
+                       "box": (100, 120, 300, 44), "strategy": "UIA"}}, "uia"
+
+    def fake_locate(ocr_items, learned, offset_xy=30, dup_dist=20,
+                    detected_boxes=None, auto_detect=False, fields=None):
+        return {"realname": {"label": {"text": "姓名", "x": 10, "y": 300, "w": 80,
+                                       "h": 26, "conf": 90},
+                             "box": (100, 360, 300, 44), "strategy": "OCR"}}
+
+    def fake_fill(fields, values, order, boxes_baseline=0):
+        seen["fields"] = dict(fields)
+        seen["baseline"] = boxes_baseline
+        return True, set(fields)
+
+    try:
+        af.locate_fields_structured = fake_struct
+        af.ocr_screen = lambda: [item("姓名", 10, 300, 80), item("张三", 10, 350)]
+        af.detect_input_boxes = lambda debug_return=False: [
+            {"x": 10, "y": 350, "w": 300, "h": 44}]
+        af.locate_fields = fake_locate
+        af._fill_located_fields = fake_fill
+        af._UIA_ROWS = []
+        af._UIA_SNAPSHOT = []
+        ok, filled = af.process_once({"qq": "123456789", "realname": "张三"}, 30, 20, {})
+    finally:
+        for name, value in saved.items():
+            setattr(af, name, value)
+
+    check("结构化不全时退回 OCR 不抛异常", ok is True, ok)
+    check("OCR 兜底时结构化字段被并入",
+          seen.get("fields", {}).get("qq", {}).get("strategy") == "UIA",
+          list(seen.get("fields", {})))
+    check("OCR 自己定位到的字段保留", "realname" in seen.get("fields", {}),
+          list(seen.get("fields", {})))
+    check("boxes_baseline 用几何框数量", seen.get("baseline") == 1, seen.get("baseline"))
 
 
 def main():
@@ -259,7 +320,8 @@ def main():
     for func in (test_normalize_text, test_match_exact, test_classify_label_word,
                  test_find_label_five_fields, test_used_words_not_reused,
                  test_duplicate_box_rejected, test_helpers,
-                 test_qq_long_label_with_hint, test_structured_locator):
+                 test_qq_long_label_with_hint, test_structured_locator,
+                 test_process_once_fallback_merge):
         print("\n-- %s" % func.__name__)
         func()
     print("\n" + "=" * 60)
