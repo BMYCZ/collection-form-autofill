@@ -9,5 +9,8 @@ pyperclip>=1.8.2
 pygetwindow>=0.0.9
 Pillow>=10.0.0
 
+# 结构化定位（读取浏览器控件）需要；缺失时自动回落到 OCR
+comtypes>=1.4.0
+
 # 打包用（可选，仅生成 exe 时需要）
 # pyinstaller>=6.0

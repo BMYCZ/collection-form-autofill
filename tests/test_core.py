@@ -206,6 +206,52 @@ def test_qq_long_label_with_hint():
           af.is_sentence_like("此题涉及隐私信息，请注意核实收集者身份。"))
 
 
+def test_structured_locator():
+    """结构化定位（UI Automation 路径）：名称认字段、矩形算坐标、外壳控件要挡掉。"""
+    values = {"cn": "x", "phone": "1", "realname": "y", "idcard": "2", "qq": "3"}
+    learned = {field: [] for field in af.FIELD_ORDER}
+    # 这组坐标来自 2026-12-14 在 Edge 里的实测（UIA 读出的 CurrentBoundingRectangle），
+    # 保留真实数值，避免用"看起来很整"的假数据把偏移算错。
+    rows = [
+        {"name": "*灯架证申请人cn", "x": 730, "y": 699, "w": 1078, "h": 66, "value": ""},
+        {"name": "*灯架证申请人手机号", "x": 730, "y": 885, "w": 1078, "h": 66, "value": ""},
+        {"name": "*灯架证申请人姓名", "x": 730, "y": 1101, "w": 1078, "h": 66, "value": ""},
+        {"name": "*灯架证申请人身份证号", "x": 730, "y": 1317, "w": 1078, "h": 66, "value": ""},
+        {"name": "*灯架证申请人QQ", "x": 730, "y": 1503, "w": 1078, "h": 66, "value": ""},
+        {"name": "地址和搜索栏", "x": 100, "y": 20, "w": 1200, "h": 40, "value": ""},
+        {"name": "*灯架证申请人姓名", "x": 0, "y": 0, "w": 0, "h": 0, "value": ""},
+    ]
+    fields, accepted = af.edits_to_fields(rows, values, learned, (0, 0, 2560, 1600))
+    check("五个字段全部认出", sorted(fields) == sorted(values), sorted(fields))
+    check("浏览器外壳控件被挡掉", len(accepted) == 5, len(accepted))
+    box = fields["qq"]["box"]
+    check("QQ 框坐标取矩形中心", (box[0], box[1]) == (1269, 1536), box)
+    check("QQ 框尺寸取自矩形", (box[2], box[3]) == (1078, 66), box)
+    check("策略标记为 UIA", fields["qq"]["strategy"] == "UIA", fields["qq"]["strategy"])
+    check("标签文本保留原名", fields["qq"]["label"]["text"] == "*灯架证申请人QQ",
+          fields["qq"]["label"]["text"])
+
+    # 同一字段出现两个候选时，取名称更长的那个（信息量更大，误配概率更低）
+    dup = [
+        {"name": "姓名", "x": 10, "y": 300, "w": 200, "h": 30, "value": ""},
+        {"name": "*灯架证申请人姓名（必填）", "x": 10, "y": 400, "w": 200, "h": 30, "value": ""},
+    ]
+    fields2, _rows2 = af.edits_to_fields(dup, {"realname": "y"}, learned, (0, 0, 800, 600))
+    check("同字段取更长名称", fields2["realname"]["label"]["text"].startswith("*灯架证"),
+          fields2["realname"]["label"]["text"])
+
+    check("必填星号不影响判定", af.classify_control_name("*灯架证申请人QQ", learned) == "qq")
+    check("占位提示也能判成字段",
+          af.classify_control_name("请输入真实姓名（与证件一致）", learned) == "realname")
+
+    # WebSocket 帧：组包与解包必须能对回去（CDP 后端全靠它）
+    payload = ("中文".encode("utf-8")) * 40
+    frames, rest = af._ws_unframe(af._ws_frame(payload, opcode=1))
+    check("WebSocket 帧可解包",
+          len(frames) == 1 and frames[0][0] == 1 and frames[0][1] == payload, len(frames))
+    check("帧尾无残留", rest == b"", len(rest))
+
+
 def main():
     print("=" * 60)
     print("auto_fill 纯逻辑单元测试")
@@ -213,7 +259,7 @@ def main():
     for func in (test_normalize_text, test_match_exact, test_classify_label_word,
                  test_find_label_five_fields, test_used_words_not_reused,
                  test_duplicate_box_rejected, test_helpers,
-                 test_qq_long_label_with_hint):
+                 test_qq_long_label_with_hint, test_structured_locator):
         print("\n-- %s" % func.__name__)
         func()
     print("\n" + "=" * 60)

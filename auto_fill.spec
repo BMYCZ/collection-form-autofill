@@ -28,6 +28,8 @@ hiddenimports = [
 ]
 hiddenimports += collect_submodules('pygetwindow')
 hiddenimports += collect_submodules('pytesseract')
+# 结构化定位用 comtypes 调 UI Automation，它按需加载 COM 类型库
+hiddenimports += collect_submodules('comtypes')
 
 # 这些库程序完全用不到，排除掉能显著瘦身（pandas/matplotlib 是被间接依赖拉进来的）
 excludes = ['pandas', 'matplotlib', 'IPython', 'lxml', 'jinja2', 'pytest', 'setuptools', 'pip']

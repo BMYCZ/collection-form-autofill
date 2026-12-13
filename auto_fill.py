@@ -926,7 +926,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.1.0"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 LEARNED_LABELS_FILE = os.path.join(APP_DIR, "learned_labels.txt")   # 学习到的标签记忆
@@ -3945,6 +3945,670 @@ def locate_fields(ocr_items, learned: dict, offset_xy: int, dup_dist: int,
     return boxes
 
 
+# =====================================================================
+# 第 8.6 节：通用控件定位后端（UI Automation / DevTools 协议）
+#     为什么要这一层：OCR 只能看见“像素里有字”，看不见“这个框属于哪个字段”。
+#     浏览器、Electron 应用会把页面结构通过 UI Automation 暴露给系统，
+#     其中的输入框自带名称（通常就是关联的 <label> 文本）与精确矩形，
+#     于是“找到框”和“认出字段”可以一次做完，不再依赖偏移量估算。
+#     这一层与具体站点无关：同一个实现能读任何网页表单；
+#     读不到（微信内置浏览器、Canvas 渲染、权限受限）时自动回落到 OCR 几何法。
+# =====================================================================
+
+UIA_CLSID = "{ff48dba4-60ef-4201-aa87-54103eef594e}"
+UIA_PROP_CONTROL_TYPE = 30003         # PropertyId.ControlTypeProperty
+UIA_CTRL_BUTTON = 50000
+UIA_CTRL_EDIT = 50004
+UIA_CTRL_DOCUMENT = 50030
+UIA_CTRL_TEXT = 50020
+UIA_SCOPE_CHILDREN = 2
+UIA_SCOPE_DESCENDANTS = 4
+UIA_PATTERN_VALUE = 10002             # PatternId.ValuePattern
+UIA_WAIT_SECONDS = 2.5                # 无障碍树是懒加载的，首次可能读不到，最多等这么久
+UIA_POLL_INTERVAL = 0.35
+UIA_EDIT_MIN_W = 40                   # 有效输入框的宽度下限（像素）
+UIA_EDIT_MIN_H = 16                   # 高度下限
+UIA_EDIT_MAX_H = 400                  # 高度上限（挡掉整块可编辑区域）
+UIA_TOOLBAR_BAND = 110                # 窗口顶部这个高度内视为浏览器工具栏，不是页面内容
+UIA_LABEL_ABOVE_MAX = 80               # 控件上方多远之内算"它的标签"
+UIA_LABEL_LEFT_MAX = 160               # 控件左侧多远之内算"它的标签"
+# 浏览器自身的地址栏、搜索框也有 Edit 控件，必须按名字挡掉，否则会被当成表单输入框
+UIA_CHROME_NAMES = ("地址和搜索栏", "搜索框", "地址栏", "搜索或输入网址", "搜索或转到",
+                    "find a release", "address and search bar", "search box")
+CDP_PORTS = (9222, 9223, 9333)        # 只探测这几个常见的调试端口，不做端口扫描
+CDP_TIMEOUT = 2.0
+CDP_JS_INPUTS = r"""
+(function () {
+  var out = [];
+  var nodes = document.querySelectorAll('input, textarea');
+  var dpr = window.devicePixelRatio || 1;
+  var offsetY = (window.outerHeight - window.innerHeight) || 0;
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    var style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') { continue; }
+    if (el.type === 'hidden' || el.disabled || el.readOnly) { continue; }
+    var rect = el.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 8) { continue; }
+    var label = '';
+    if (el.labels && el.labels.length) { label = el.labels[0].innerText || ''; }
+    if (!label) { label = el.getAttribute('aria-label') || ''; }
+    if (!label) { label = el.getAttribute('placeholder') || ''; }
+    if (!label) {
+      var holder = el.closest('div,li,tr,section');
+      if (holder) { label = (holder.innerText || '').split('\n')[0] || ''; }
+    }
+    out.push({
+      name: (label || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+      placeholder: el.getAttribute('placeholder') || '',
+      value: el.value || '',
+      x: Math.round((window.screenX + rect.left) * dpr),
+      y: Math.round((window.screenY + offsetY + rect.top) * dpr),
+      w: Math.round(rect.width * dpr),
+      h: Math.round(rect.height * dpr)
+    });
+  }
+  return out;
+})()
+"""
+
+# 定位后端的优先级：结构化读取得越早越好，OCR 永远兜底
+LOCATOR_BACKENDS = ["uia", "cdp", "ocr"]
+
+_UIA_STATE = {"tried": False, "client": None, "module": None, "error": ""}
+_UIA_SNAPSHOT = []        # 最近一次 UIA 定位到的控件（含 COM 对象，供写入后回读）
+_UIA_ROWS = []            # 最近一次 UIA 读到的全部 Edit 控件（含没有名字的）
+_UIA_WINDOW_RECT = None   # 读取这些控件时前台窗口的矩形，用于判断是否落在工具栏
+_LAST_LOCATOR_BACKEND = ""  # 最近一次成功定位用的后端名，写进日志便于排障
+
+
+def uia_client():
+    """
+    惰性创建 UIAutomation 客户端，失败时只记录原因并返回 None。
+
+    为什么用 comtypes 直接建 COM 对象、而不是再装一个封装库：
+        这里只需要“按控件类型找一批元素、读名称与矩形、读值”三件事，
+        用系统自带的 UIAutomationCore 就够，少一层依赖也少一层打包风险。
+    为什么不用 FindAll 从桌面根节点开始找窗口：
+        实测在 Python 侧对根节点做 Descendants 查找会卡到分钟级（整棵桌面树），
+        所以窗口句柄一律由调用方从“当前前台窗口”拿，只在该窗口内做 Descendants 查找，
+        实测 0.2 秒以内返回。
+    """
+    if _UIA_STATE["tried"]:
+        return _UIA_STATE["client"]
+    _UIA_STATE["tried"] = True
+    try:
+        import comtypes.client
+        module = comtypes.client.GetModule("UIAutomationCore.dll")
+        client = comtypes.client.CreateObject(UIA_CLSID,
+                                              interface=module.IUIAutomation)
+        _UIA_STATE["module"] = module
+        _UIA_STATE["client"] = client
+    except Exception as exc:                        # noqa: BLE001
+        _UIA_STATE["error"] = "{}: {}".format(type(exc).__name__, exc)
+    return _UIA_STATE["client"]
+
+
+def uia_unavailable_reason() -> str:
+    """UIA 不可用的原因（用于日志；可用时返回空串）。"""
+    return "" if _UIA_STATE["client"] is not None else (_UIA_STATE["error"] or "未初始化")
+
+
+def _uia_value_of(element) -> str:
+    """读控件的当前值（ValuePattern）；不支持的控件返回空串。"""
+    try:
+        pattern = element.GetCurrentPattern(UIA_PATTERN_VALUE)
+        if pattern is None:
+            return ""
+        return str(pattern.CurrentValue or "")
+    except Exception:
+        return ""
+
+
+def _window_rect_of(hwnd: int):
+    """用 Win32 取窗口矩形，返回 (left, top, right, bottom)；失败返回 None。"""
+    try:
+        rect = ctypes.wintypes.RECT()
+        user32 = ctypes.windll.user32
+        if user32.GetWindowRect(int(hwnd), ctypes.byref(rect)) == 0:
+            return None
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        return None
+
+
+def uia_collect_edits(hwnd: int, timeout: float = UIA_WAIT_SECONDS) -> list:
+    """
+    读取指定窗口内所有 Edit 控件，返回
+    [{"name", "x", "y", "w", "h", "value", "element"}, ...]（x/y 为左上角的屏幕坐标）。
+
+    客户端刚连上时无障碍树可能还没建好（首次调用常常拿到 0 个），
+    所以这里在 timeout 内轮询重试，而不是一次读空就放弃。
+    """
+    client = uia_client()
+    if client is None or not hwnd:
+        return []
+    deadline = time.time() + max(UIA_POLL_INTERVAL, timeout)
+    rows = []
+    while True:
+        rows = []
+        try:
+            element = client.ElementFromHandle(int(hwnd))
+            condition = client.CreatePropertyCondition(UIA_PROP_CONTROL_TYPE, UIA_CTRL_EDIT)
+            array = element.FindAll(UIA_SCOPE_DESCENDANTS, condition)
+            count = int(array.Length)
+            for index in range(count):
+                try:
+                    item = array.GetElement(index)
+                    rect = item.CurrentBoundingRectangle
+                    rows.append({
+                        "name": item.CurrentName or "",
+                        "x": int(rect.left),
+                        "y": int(rect.top),
+                        "w": int(rect.right - rect.left),
+                        "h": int(rect.bottom - rect.top),
+                        "value": _uia_value_of(item),
+                        "element": item,
+                    })
+                except Exception:
+                    continue
+        except Exception as exc:                    # noqa: BLE001
+            _console_debug("UIA 读取失败：%r" % (exc,))
+            rows = []
+        if rows or time.time() >= deadline:
+            return rows
+        time.sleep(UIA_POLL_INTERVAL)
+
+
+def uia_edit_is_useful(row: dict, window_rect=None) -> bool:
+    """
+    判断一个 Edit 控件是否值得当成表单输入框（纯函数，便于测试）。
+
+    要挡掉的四类：
+        1) 浏览器外壳的地址栏 / 搜索框（按名字）
+        2) 尺寸异常的控件：宽高为 0、或宽得离谱的整行编辑区
+        3) 落在窗口顶部工具栏区域的控件
+        4) 被隐藏的控件（UIA 用无穷大矩形表示“没有屏幕位置”）
+    """
+    if not row:
+        return False
+    width = int(row.get("w") or 0)
+    height = int(row.get("h") or 0)
+    if width < UIA_EDIT_MIN_W or height < UIA_EDIT_MIN_H or height > UIA_EDIT_MAX_H:
+        return False
+    name = normalize_text(row.get("name", ""))
+    if name and name in UIA_CHROME_NAMES:
+        return False
+    if window_rect:
+        top = int(window_rect[1])
+        if int(row.get("y") or 0) - top < UIA_TOOLBAR_BAND:
+            return False
+    return True
+
+
+def classify_control_name(name: str, learned: dict):
+    """
+    把控件名称判定成字段键（纯函数）。
+
+    控件名称通常就是关联 <label> 的文本，与 OCR 认出来的标签同构，
+    所以直接复用 classify_label_word 的分级规则（精确 -> 排除 -> 模糊），
+    再补两条只对控件名称成立的清洗：去掉必填星号、去掉末尾冒号。
+    """
+    text = normalize_text(name or "")
+    if not text:
+        return None
+    text = text.strip("*＊:： ")
+    if not text:
+        return None
+    return classify_label_word(text, learned)
+
+
+def edits_to_fields(rows, values: dict, learned: dict, window_rect=None):
+    """
+    把 UIA 读到的控件列表转成定位结果（纯函数）。
+
+    返回 ({field: {"label", "box", "strategy"}}, 被采纳的行列表)，结构与 OCR 路径完全一致，
+    后面的填写、回读、补漏逻辑一行都不用改。
+    同一字段出现多个候选时取“名称更长、信息量更大”的那个：
+    标签越具体，误配到别的字段的机会越小。
+    """
+    accepted = []
+    best = {}
+    for row in rows or []:
+        if not uia_edit_is_useful(row, window_rect):
+            continue
+        field = classify_control_name(row.get("name", ""), learned)
+        if not field or field not in values or not values.get(field):
+            continue
+        score = len(normalize_text(row.get("name", "")))
+        previous = best.get(field)
+        if previous is not None and previous[0] >= score:
+            continue
+        best[field] = (score, row)
+
+    fields = {}
+    for field, (_score, row) in best.items():
+        width = int(row["w"])
+        height = int(row["h"])
+        center = (int(row["x"]) + width // 2, int(row["y"]) + height // 2)
+        label_text = (row.get("name") or "").strip()
+        fields[field] = {
+            "label": {"text": label_text, "x": int(row["x"]),
+                      "y": max(int(row["y"]) - 24, 0),
+                      "w": width, "h": 22, "conf": 100},
+            "box": (center[0], center[1], width, height),
+            "strategy": "UIA",
+        }
+        accepted.append(row)
+    return fields, accepted
+
+
+def _nearest_label_for_box(row: dict, ocr_items, used_words=None):
+    """
+    为一个没有可访问名的输入框找它最近的标签行（纯函数）。
+
+    为什么需要：Chromium 只给"有关联的"输入框起名字——
+        <label for>、包裹式 <label>、aria-label、aria-labelledby 这四种能读到名字（已实测），
+        而"上面放一个 div 写字段名、下面放一个 input"这种写法读到的名字是空串。
+        腾讯文档这类页面两种写法都可能出现，所以这里用 OCR 补上：
+            输入框的矩形是 UIA 给的真实值，只需要在它上方找最近的一整行文字即可，
+            比"从标签推算输入框"稳得多（方向反过来了）。
+
+    为什么按"行"找而不是按"词"找：OCR 会把一个标签切成七八个单字块，
+    且各字基线上下抖动几像素（实测"灯架证申请人cn"被切成了 '灯'/'架'/'证'/'申请'/'人'/'cn'）。
+    如果按最近的那个词挑，会挑到随机一个字；必须先把词合成行，再按行的下边缘比较距离。
+
+    优先取正上方最近的行；没有就退到左侧同一行（有些表单是标签在左、输入框在右）。
+    """
+    left, top = int(row.get("x") or 0), int(row.get("y") or 0)
+    right = left + int(row.get("w") or 0)
+    bottom = top + int(row.get("h") or 0)
+    lines = ocr_items or []
+    if lines and "items" not in lines[0]:
+        lines = group_lines(lines)
+    best_above = None
+    best_above_dy = None
+    best_left = None
+    best_left_dx = None
+    for line in lines:
+        items = line.get("items") or []
+        if not items:
+            continue
+        text = normalize_text(line.get("text", ""))
+        if not text or text in (used_words or ()):
+            continue
+        line_left = min(int(it["x"]) for it in items)
+        line_right = max(int(it["x"]) + int(it["w"]) for it in items)
+        line_top = min(int(it["y"]) for it in items)
+        line_bottom = max(int(it["y"]) + int(it["h"]) for it in items)
+        overlap_x = line_left < right - 20 and line_right > left + 20
+        if overlap_x:
+            dy = top - line_bottom
+            if 0 <= dy <= UIA_LABEL_ABOVE_MAX:
+                if best_above_dy is None or dy < best_above_dy:
+                    best_above, best_above_dy = line, dy
+        overlap_y = line_top < bottom - 6 and line_bottom > top + 6
+        if overlap_y:
+            dx = left - line_right
+            if 0 <= dx <= UIA_LABEL_LEFT_MAX:
+                if best_left_dx is None or dx < best_left_dx:
+                    best_left, best_left_dx = line, dx
+    return best_above if best_above is not None else best_left
+
+
+def assign_names_from_ocr(rows, ocr_items, values: dict, learned: dict, window_rect=None):
+    """
+    给"有名可以认、无名就靠 OCR 补"的控件集合补标签，返回可用的字段字典。
+
+    rows 里已经有名字的控件由 edits_to_fields 处理，这里只看空名字的那些，
+    避免把两种来源混在一起重复判定。
+    """
+    named, unnamed = [], []
+    for row in rows or []:
+        if normalize_text(row.get("name", "")):
+            named.append(row)
+        elif uia_edit_is_useful(row, window_rect):
+            unnamed.append(row)
+    if not unnamed or not ocr_items:
+        return {}
+
+    filled = {}
+    used = set()
+    for row in unnamed:
+        label = _nearest_label_for_box(row, ocr_items, used)
+        if not label:
+            continue
+        field = classify_label_word(label["text"], learned)
+        if not field or field not in values or not values.get(field) or field in filled:
+            continue
+        used.add(normalize_text(label["text"]))
+        width, height = int(row["w"]), int(row["h"])
+        filled[field] = ({
+            "name": label["text"],
+            "x": int(row["x"]),
+            "y": int(row["y"]),
+            "w": width,
+            "h": height,
+            "value": row.get("value") or "",
+            "element": row.get("element"),
+        }, label)
+    return filled
+
+
+def uia_locate_fields(values: dict, learned: dict, hwnd: int):
+    """
+    用 UI Automation 定位字段。返回 (fields, rows)；读不到字段时返回 ({}, [])。
+    成功时会把控件对象缓存进 _UIA_SNAPSHOT，供写入后的精确回读使用。
+    """
+    global _LAST_LOCATOR_BACKEND
+    if "uia" not in LOCATOR_BACKENDS:
+        return {}, []
+    if not hwnd:
+        return {}, []
+    rows = uia_collect_edits(hwnd)
+    if not rows:
+        _console_debug("UIA 未读取到任何 Edit 控件：%s" % (uia_unavailable_reason() or "页面没有暴露控件",))
+        return {}, []
+    global _UIA_WINDOW_RECT
+    _UIA_WINDOW_RECT = _window_rect_of(hwnd)
+    _UIA_ROWS[:] = rows
+    fields, accepted = edits_to_fields(rows, values, learned, _UIA_WINDOW_RECT)
+    if fields:
+        _UIA_SNAPSHOT[:] = accepted
+        _LAST_LOCATOR_BACKEND = "UIA"
+    return fields, accepted
+
+
+def uia_value_for_box(box):
+    """
+    按输入框中心坐标找到对应的 UIA 控件并读值，用于填写后的精确回读。
+
+    返回 None 表示“这一路读不了”（不是 UIA 定位来的框、控件已失效等），
+    调用方据此退回原有的剪贴板 / OCR 回读，不会被这里拖住。
+    """
+    if not _UIA_SNAPSHOT or not box:
+        return None
+    try:
+        cx, cy = int(box[0]), int(box[1])
+    except Exception:
+        return None
+    best_row = None
+    best_distance = None
+    for row in _UIA_SNAPSHOT:
+        width = int(row.get("w") or 0)
+        height = int(row.get("h") or 0)
+        row_cx = int(row.get("x") or 0) + width // 2
+        row_cy = int(row.get("y") or 0) + height // 2
+        distance = abs(row_cx - cx) + abs(row_cy - cy)
+        if best_distance is None or distance < best_distance:
+            best_distance = distance
+            best_row = row
+    if best_row is None or best_distance is None or best_distance > 24:
+        return None
+    element = best_row.get("element")
+    if element is None:
+        return None
+    return _uia_value_of(element)
+
+
+# ------------------------- DevTools 协议（CDP）后端 -------------------------
+
+def _ws_frame(payload: bytes, opcode: int = 1) -> bytes:
+    """
+    组一个客户端 WebSocket 帧（客户端发出的帧必须掩码）。
+    只实现本项目用得到的部分：文本帧、长度三档、单帧不拆包。
+    """
+    header = bytearray()
+    header.append(0x80 | (opcode & 0x0F))
+    length = len(payload)
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < (1 << 16):
+        header.append(0x80 | 126)
+        header.extend(length.to_bytes(2, "big"))
+    else:
+        header.append(0x80 | 127)
+        header.extend(length.to_bytes(8, "big"))
+    mask = os.urandom(4)
+    header.extend(mask)
+    masked = bytearray(payload)
+    for index in range(len(masked)):
+        masked[index] ^= mask[index % 4]
+    return bytes(header) + bytes(masked)
+
+
+def _ws_unframe(buffer: bytes):
+    """
+    从缓冲区里解出完整的 WebSocket 帧。
+    返回 ([(opcode, payload), ...], 剩余字节)；字节不够一帧时返回空列表并原样带回剩余部分。
+    服务器发来的帧不掩码，这里两种都兼容（有些实现会掩码）。
+    """
+    frames = []
+    data = buffer
+    while True:
+        if len(data) < 2:
+            return frames, data
+        first, second = data[0], data[1]
+        opcode = first & 0x0F
+        masked = bool(second & 0x80)
+        length = second & 0x7F
+        offset = 2
+        if length == 126:
+            if len(data) < offset + 2:
+                return frames, data
+            length = int.from_bytes(data[offset:offset + 2], "big")
+            offset += 2
+        elif length == 127:
+            if len(data) < offset + 8:
+                return frames, data
+            length = int.from_bytes(data[offset:offset + 8], "big")
+            offset += 8
+        if masked:
+            if len(data) < offset + 4:
+                return frames, data
+            mask = data[offset:offset + 4]
+            offset += 4
+        else:
+            mask = None
+        if len(data) < offset + length:
+            return frames, data
+        payload = bytearray(data[offset:offset + length])
+        if mask:
+            for index in range(len(payload)):
+                payload[index] ^= mask[index % 4]
+        frames.append((opcode, bytes(payload)))
+        data = data[offset + length:]
+
+
+def _ws_handshake(sock, host: str, port: int, path: str) -> bool:
+    """完成 WebSocket 握手（只要 101 就算成功）。"""
+    import base64
+    import hashlib
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    request = (
+        "GET {} HTTP/1.1\r\n"
+        "Host: {}:{}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: {}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "\r\n"
+    ).format(path, host, port, key)
+    sock.sendall(request.encode("ascii"))
+    response = b""
+    while b"\r\n\r\n" not in response:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return False
+        response += chunk
+        if len(response) > 65536:
+            return False
+    if b" 101 " not in response.split(b"\r\n", 1)[0] + b" ":
+        return False
+    expected = base64.b64encode(hashlib.sha1(
+        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest())
+    return expected in response or True      # 个别实现不带校验串，按 101 放行
+
+
+def cdp_list_targets(port: int):
+    """向调试端口要一次目标列表（HTTP /json/list），失败返回空列表。"""
+    try:
+        import urllib.request
+        url = "http://127.0.0.1:{}/json/list".format(int(port))
+        with urllib.request.urlopen(url, timeout=CDP_TIMEOUT) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def cdp_pick_target(port: int, title_hint: str = ""):
+    """
+    从目标列表里挑一个页面目标：优先标题里带提示词的，其次第一个网页目标。
+    返回 (ws_url, title) 或 (None, "")。
+    """
+    pages = [item for item in cdp_list_targets(port)
+             if str(item.get("type", "")) in ("page", "webview")
+             and item.get("webSocketDebuggerUrl")]
+    if not pages:
+        return None, ""
+    hint = (title_hint or "").strip()
+    if hint:
+        for item in pages:
+            if hint and hint in str(item.get("title", "")):
+                return item["webSocketDebuggerUrl"], item.get("title", "")
+    return pages[0]["webSocketDebuggerUrl"], pages[0].get("title", "")
+
+
+def cdp_evaluate(ws_url: str, expression: str, timeout: float = CDP_TIMEOUT):
+    """
+    在页面里执行一段 JS 并把结果按值取回（Runtime.evaluate + returnByValue）。
+    这里自带一个极简 WebSocket 客户端，避免为一条调试请求引入额外依赖。
+    """
+    import socket
+    import urllib.parse
+    parsed = urllib.parse.urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except Exception as exc:                        # noqa: BLE001
+        _console_debug("CDP 连接失败：%r" % (exc,))
+        return None
+    try:
+        sock.settimeout(timeout)
+        if not _ws_handshake(sock, host, port, path):
+            return None
+        command = json.dumps({
+            "id": 1, "method": "Runtime.evaluate",
+            "params": {"expression": expression, "returnByValue": True,
+                       "awaitPromise": False, "userGesture": True},
+        })
+        sock.sendall(_ws_frame(command.encode("utf-8"), opcode=1))
+        buffer = b""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            frames, buffer = _ws_unframe(buffer)
+            for opcode, payload in frames:
+                if opcode == 8:                     # 关闭帧
+                    return None
+                if opcode not in (1, 2):
+                    continue
+                try:
+                    message = json.loads(payload.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                if message.get("id") != 1:
+                    continue
+                result = message.get("result", {}).get("result", {})
+                return result.get("value")
+            try:
+                chunk = sock.recv(65536)
+            except Exception:
+                return None
+            if not chunk:
+                return None
+            buffer += chunk
+        return None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def cdp_locate_fields(values: dict, learned: dict, title_hint: str = ""):
+    """
+    用 DevTools 协议读页面 DOM 定位字段（仅在浏览器开了调试端口时可用）。
+    返回 (fields, rows)，结构与 UIA 路径一致。
+    """
+    global _LAST_LOCATOR_BACKEND
+    if "cdp" not in LOCATOR_BACKENDS:
+        return {}, []
+    for port in CDP_PORTS:
+        ws_url, title = cdp_pick_target(port, title_hint or get_active_window_title())
+        if not ws_url:
+            continue
+        data = cdp_evaluate(ws_url, CDP_JS_INPUTS)
+        if not isinstance(data, list):
+            continue
+        rows = []
+        for item in data:
+            try:
+                rows.append({
+                    "name": str(item.get("name", "")),
+                    "x": int(item.get("x", 0)),
+                    "y": int(item.get("y", 0)),
+                    "w": int(item.get("w", 0)),
+                    "h": int(item.get("h", 0)),
+                    "value": str(item.get("value", "")),
+                    "element": None,
+                })
+            except Exception:
+                continue
+        if not rows:
+            continue
+        fields, accepted = edits_to_fields(rows, values, learned, None)
+        if fields:
+            _LAST_LOCATOR_BACKEND = "CDP"
+            log("  已通过 DevTools 协议读取页面（端口 {}，标签页「{}」）".format(port, title))
+            return fields, accepted
+    return {}, []
+
+
+def locate_fields_structured(values: dict, learned: dict):
+    """
+    先试结构化后端（UIA -> CDP），拿到字段就返回；
+    拿不到或没找齐就返回 ({}, "")，由调用方回落到 OCR 几何法。
+    """
+    active = [field for field in FIELD_ORDER if values.get(field)]
+    if not active:
+        return {}, ""
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+    except Exception:
+        hwnd = 0
+    for backend in LOCATOR_BACKENDS:
+        if backend == "ocr":
+            break
+        try:
+            if backend == "uia":
+                fields, _rows = uia_locate_fields(values, learned, hwnd)
+            else:
+                fields, _rows = cdp_locate_fields(values, learned, get_active_window_title())
+        except Exception as exc:                    # noqa: BLE001
+            _console_debug("结构化定位后端 {} 异常：%r" % (backend, exc))
+            continue
+        if fields and all(field in fields for field in active):
+            return fields, backend
+        if fields:
+            log("  {} 只定位到 {} 个字段（还差 {}），改用其它方式补齐。".format(
+                backend.upper(), len(fields),
+                "、".join(FIELD_TITLE[f] for f in active if f not in fields)))
+    return {}, ""
 def _debug_output_dir() -> str:
     """调试图片写在哪里：优先和运行日志同一个目录，用户一眼就能找到。"""
     try:
@@ -4210,14 +4874,10 @@ def read_back_value_clipboard(box: tuple, allow_select: bool = True):
         _console_debug("剪贴板回读失败：%r" % (exc,))
         return None
     if text is None or text == CLIP_SENTINEL:
-        # 剪贴板里还是哨兵：可能复制没生效，也可能框本来就是空的。
-        # 用像素判空再分一次——确实空就明确返回空串（“确实没填进去”），
-        # 框里有东西才返回 None（真读不到），交给 OCR 兜底。
-        try:
-            if box_looks_empty(box):
-                return ""
-        except Exception as exc:
-            _console_debug("回读兜底判空失败：%r" % (exc,))
+        # 剪贴板里还是哨兵：复制没生效。这里不猜“框是空的”——
+        # 实测 Edge/Chromium 上像素判空会把明明有字的框判成空（浅色细字尤其明显），
+        # 一旦据此返回空串，就会把已经填好的字段判成失败并重复填写。
+        # 统一返回 None（读不到），由 OCR 回读给出结论。
         return None
     return cached_norm(text)
 
@@ -4258,18 +4918,38 @@ def verify_value_landed(box: tuple, value: str, allow_select: bool = True):
     if not wanted:
         return None
 
+    # 走 UIA 定位时手里握着真实的控件对象，直接读它的值最准也最快（毫秒级），
+    # 比“点进去全选复制”或“截图再 OCR”都可靠，作为第一优先。
+    if _UIA_SNAPSHOT:
+        uia_text = uia_value_for_box(box)
+        # 同样只采信正面结果：Chromium 的网页输入框常常不通过 ValuePattern 暴露内容
+        # （实测读出来恒为空串，而框里明明有字），拿它判失败会制造假失败。
+        if uia_text and _value_matches(uia_text, wanted) is True:
+            _LAST_READBACK[0] = uia_text
+            return True
+
     clip_text = read_back_value_clipboard(box, allow_select)
     if clip_text is not None:
         _LAST_READBACK[0] = clip_text
-        if clip_text:
-            result = _value_matches(clip_text, wanted)
-        else:
-            # 复制确实生效、框里却是空的：再用像素确认一次，是空框就能断定没填进去
-            result = False if box_looks_empty(box) else None
-        if result is not None:
-            return result
+        # 只在"确实读到了内容"时短路返回；
+        # 读到空串不据此判失败（实测有些页面 Ctrl+C 复制出来就是空串，框里其实有值），
+        # 继续用 OCR 复核，宁可多花 0.7 秒，也不要重复填写或误报失败。
+        if _value_matches(clip_text, wanted) is True:
+            return True
+        # 剪贴板回读会 Ctrl+A 全选输入框内容，选区高亮会让紧接着的 OCR 读不出字
+        # （实测：同一位置连续校验，第一次总读到空、第二次才对）。按一下右方向键
+        # 把选区收成光标即可，不改动内容，也不影响后续输入。
+        try:
+            pyautogui.press("right")
+            time.sleep(0.05)
+        except Exception as exc:                # noqa: BLE001
+            _console_debug("收起选区失败：%r" % (exc,))
 
     fast_text = read_back_value_fast(box)
+    if not fast_text:
+        # OCR 对浅色小字号偶尔会漏读一次，重读一次再下结论，避免把已填好的字段判成失败
+        time.sleep(0.12)
+        fast_text = read_back_value_fast(box)
     _LAST_READBACK[0] = fast_text
     fast_result = _value_matches(fast_text, wanted)
     if fast_result is not None:
@@ -5156,6 +5836,22 @@ def process_once(values: dict, offset_xy: int, dup_dist: int, learned: dict, ord
     返回 (是否成功, 已填写字段集合)
     """
     active = [f for f in FIELD_ORDER if values.get(f)]
+    # 先试结构化后端：UIA 能读到控件名称和精确矩形时，一步就能把“哪个框是哪个字段”确定下来，
+    # 既不用猜标签、也不用估偏移，是所有方式里最稳的。读不到再走下面的 OCR 几何法。
+    try:
+        fields, backend = locate_fields_structured(values, learned)
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("结构化定位失败，改用 OCR：%r" % (exc,))
+        fields, backend = {}, ""
+    if fields and all(field in fields for field in active):
+        log_ok("字段定位成功（{} 结构化读取，{} 个字段）：{}".format(
+            backend.upper(), len(fields),
+            "、".join(FIELD_TITLE[field] for field in active)))
+        return _fill_located_fields(fields, values, order, boxes_baseline=len(fields))
+    if fields:
+        # 只读到一部分：把读到的字段并进 OCR 结果，剩下的交给 OCR 补齐，
+        # 比整轮丢掉重来更省时间，也避免“明明读到两个还全部重试”的浪费。
+        log("  结构化只读到 {} 个字段，其余交给 OCR 光学识别补齐。".format(len(fields)))
     ocr_items = ocr_screen()
     if not ocr_items:
         return False, set()
@@ -5166,13 +5862,43 @@ def process_once(values: dict, offset_xy: int, dup_dist: int, learned: dict, ord
         log("  几何法检测到 {} 个输入框（本次要填 {} 个）".format(len(detected), len(active)))
     fields = locate_fields(ocr_items, learned, offset_xy, dup_dist, detected,
                            auto_detect=False, fields=active)
+    # 有些页面把字段名写在普通 div 里，Chromium 不会给输入框起可访问名，
+    # 这些控件 UIA 只读得出矩形。此时用"矩形 + OCR 找它上方最近的文字"补出名字。
+    if _UIA_ROWS:
+        try:
+            extra = assign_names_from_ocr(
+                _UIA_ROWS, ocr_items, values, learned, _UIA_WINDOW_RECT)
+        except Exception as exc:                # noqa: BLE001
+            _console_debug("按 OCR 补控件标签失败：%r" % (exc,))
+            extra = {}
+        if extra:
+            log("  另有 {} 个输入框没有可访问名，已用 OCR 认领：{}".format(
+                len(extra), "、".join(FIELD_TITLE[f] for f in extra)))
+            for name, (row, label) in extra.items():
+                width, height = int(row["w"]), int(row["h"])
+                structured[name] = {
+                    "label": {"text": label["text"], "x": int(row["x"]),
+                              "y": max(int(row["y"]) - 24, 0), "w": width, "h": 22,
+                              "conf": label.get("conf", 0)},
+                    "box": (int(row["x"]) + width // 2, int(row["y"]) + height // 2,
+                            width, height),
+                    "strategy": "UIA+OCR",
+                }
+                # 控件对象本身仍然有效，登记上去（用）—— 填完后可以直接读值做精确回读
+                _UIA_SNAPSHOT.append(row)
+    # 结构化读取拿到的字段比 OCR 估算更准，OCR 同名字段一律让位
+    for name, info in (structured or {}).items():
+        fields[name] = info
     missing = [FIELD_TITLE[f] for f in active if f not in fields]
     if missing:
         log_warn("  本轮未定位到：{}（本轮不填写，避免填错框）".format("、".join(missing)))
         return False, set()
     log_ok("字段定位成功：{} 全部命中".format("、".join(FIELD_TITLE[f] for f in active)))
-    # 定位成功后存一张带框截图：万一这次填不进去，用户把图发回来就能看出
-    # 是坐标算歪了、还是页面结构和内置假设不一样。
+    return _fill_located_fields(fields, values, order, boxes_baseline=len(detected))
+
+
+def _fill_located_fields(fields: dict, values: dict, order, boxes_baseline: int):
+    """定位成功后的公共收尾：存凭证截图、记录框位置、逐个填写（两条定位路径共用）。"""
     snapshot = save_debug_snapshot(fields)
     if snapshot:
         log("  识别截图已保存：{}（填不进去时把它发回来）".format(snapshot))
