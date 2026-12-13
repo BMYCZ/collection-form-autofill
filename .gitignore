@@ -1,0 +1,33 @@
+# ---- Python 运行时 ----
+__pycache__/
+*.py[cod]
+*.pyd
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ---- 打包产物 ----
+build/
+dist/
+release/
+*.spec
+*.exe
+*.zip
+
+# ---- 运行时生成的文件（含个人信息，别提交）----
+tesseract_path.txt
+learned_labels.txt
+page_profile.json
+运行日志.txt
+debug.log
+err_gui.txt
+out_gui.txt
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
