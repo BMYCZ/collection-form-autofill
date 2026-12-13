@@ -1,0 +1,188 @@
+# -*- coding: utf-8 -*-
+"""
+纯逻辑单元测试 —— 不碰屏幕、不需要 Tesseract，任何机器上都能跑通。
+
+覆盖的是这个项目最容易出错、也最值得回归的几块：
+    1. 文本归一化（题号剥离、大小写、空白、全角）
+    2. 精确标签匹配
+    3. 标签分类（一级精确 / 二级模糊）
+    4. 五个字段的标签定位（含“身份证号不能被判成 QQ”的防误判）
+    5. 已占用词不能复用
+    6. 输入框重复判定
+
+运行：
+    python tests/test_core.py
+或者：
+    pytest tests/test_core.py
+"""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import auto_fill as af
+
+
+# --------------------------------------------------------------------------
+# 测试脚手架：不依赖 pytest 也能跑，有 pytest 也能被收集
+# --------------------------------------------------------------------------
+_PASSED = []
+_FAILED = []
+
+
+def check(name, condition, detail=""):
+    if condition:
+        _PASSED.append(name)
+        print("  [PASS] %s" % name)
+    else:
+        _FAILED.append(name)
+        print("  [FAIL] %s%s" % (name, ("  | " + str(detail)) if detail else ""))
+
+
+def item(text, x, y, w=None, h=26, conf=90, block=0, line=0):
+    """按 auto_fill 的真实结构造一个 OCR 词条（键名是 x/y/w/h，不是 left/top）。"""
+    return {"text": text, "x": x, "y": y,
+            "w": w if w else max(len(text) * 18, 12), "h": h,
+            "conf": conf, "block": block, "line": line}
+
+
+def sample_form():
+    """一页典型的五行表单：题号 + 标签 + 输入框占位。"""
+    return [
+        item("01", 40, 96, 22), item("QQ号（必填）否则无法联系", 76, 96, 300),
+        item("02", 40, 196, 22), item("姓名或CN", 76, 196, 120),
+        item("03", 40, 296, 22), item("手机号", 76, 296, 90),
+        item("04", 40, 396, 22), item("身份证号", 76, 396, 100),
+        item("请输入", 90, 136, 60), item("请输入", 90, 236, 60),
+        item("请输入", 90, 336, 60), item("请输入", 90, 436, 60),
+        item("提交", 800, 900, 80),
+    ]
+
+
+# --------------------------------------------------------------------------
+# 1. 文本归一化
+# --------------------------------------------------------------------------
+def test_normalize_text():
+    check("归一去题号：01 QQ号（必填）…",
+          af.normalize_text("01 QQ号（必填）否则无法联系") == "qq号必填否则无法联系",
+          af.normalize_text("01 QQ号（必填）否则无法联系"))
+    check("归一去空白与冒号", af.normalize_text("  手机号:  ") == "手机号")
+    check("归一去内部空格", af.normalize_text("QQ 号") == "qq号")
+    check("归一大小写", af.normalize_text("QQ号") == af.normalize_text("qq号"))
+    check("归一空串", af.normalize_text("") == "")
+
+
+# --------------------------------------------------------------------------
+# 2. 精确标签匹配
+# --------------------------------------------------------------------------
+def test_match_exact():
+    check("精确命中 CN 候选「姓名或CN」",
+          af.match_exact("姓名或CN", af.LABEL_CANDIDATES["cn"]))
+    check("精确命中手机号", af.match_exact("手机号", af.LABEL_CANDIDATES["phone"]))
+    check("精确命中姓名", af.match_exact("姓名", af.LABEL_CANDIDATES["realname"]))
+    check("精确命中身份证号",
+          af.match_exact("灯架证申请人身份证号", af.LABEL_CANDIDATES["idcard"]))
+    check("不把「身份证号」当成 QQ",
+          not af.match_exact("身份证号", af.LABEL_CANDIDATES["qq"]))
+    check("不把「提交」当成任何标签",
+          not af.match_exact("提交", af.LABEL_CANDIDATES["qq"]))
+
+
+# --------------------------------------------------------------------------
+# 3. 标签分类
+# --------------------------------------------------------------------------
+def test_classify_label_word():
+    cases = [("QQ号", "qq"), ("手机号", "phone"), ("手机", "phone"),
+             ("姓名", "realname"), ("身份证号", "idcard"), ("CN", "cn")]
+    for word, expect in cases:
+        got = af.classify_label_word(word, {})
+        check("分类 %s -> %s" % (word, af.FIELD_TITLE[expect]), got == expect, got)
+    check("无关词不会被分类", af.classify_label_word("提交", {}) is None)
+
+
+# --------------------------------------------------------------------------
+# 4. 五个字段的标签定位
+# --------------------------------------------------------------------------
+def test_find_label_five_fields():
+    items = sample_form()
+    expected = {"qq": "QQ号（必填）否则无法联系", "cn": "姓名或CN",
+                "phone": "手机号", "idcard": "身份证号"}
+    for field, want in expected.items():
+        label = af.find_label(field, items, {}, set())
+        check("定位 %s -> %s" % (af.FIELD_TITLE[field], want),
+              label is not None and label["text"] == want,
+              label["text"] if label else None)
+    check("身份证号不会被 QQ 抢走",
+          af.find_label("qq", items, {}, set())["text"] != "身份证号")
+
+
+def test_used_words_not_reused():
+    """cn 用了「姓名或CN」之后，realname 不能再用同一个词。"""
+    items = sample_form()
+    used = set()
+    first = af.find_label("cn", items, {}, used)
+    second = af.find_label("realname", items, {}, used)
+    check("cn 先占用「姓名或CN」", first is not None and first["text"] == "姓名或CN",
+          first["text"] if first else None)
+    check("realname 不复用已被占用的词",
+          second is None or (second["text"], second["y"]) != (first["text"], first["y"]),
+          second["text"] if second else None)
+
+
+# --------------------------------------------------------------------------
+# 5. 输入框重复判定
+# --------------------------------------------------------------------------
+def test_duplicate_box_rejected():
+    """不变式：留下来的任意两个输入框，中心距离必须 >= dup_dist。
+    只给一个输入框时，几个字段会扑向同一位置，去重逻辑必须把多余的挡掉。"""
+    items = sample_form()
+    dup_dist = 20
+    found = af.locate_fields(items, {}, 30, dup_dist,
+                             detected_boxes=[(300, 300, 400, 50)], auto_detect=False)
+    boxes = [v["box"] for v in found.values()]
+    too_close = []
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            dx = boxes[i][0] - boxes[j][0]
+            dy = boxes[i][1] - boxes[j][1]
+            if (dx * dx + dy * dy) ** 0.5 < dup_dist:
+                too_close.append((i, j))
+    check("留下来的输入框两两距离 >= dup_dist", not too_close, too_close)
+    check("抢同一个框时会被裁掉一部分字段", len(found) < len(af.FIELD_ORDER), len(found))
+
+
+# --------------------------------------------------------------------------
+# 6. 占位符与数字校验
+# --------------------------------------------------------------------------
+def test_helpers():
+    check("「请输入」是占位符", af.contains_placeholder("请输入"))
+    check("「请输入你的QQ号」是占位符", af.contains_placeholder("请输入你的QQ号"))
+    check("「姓名」不是占位符", not af.contains_placeholder("姓名"))
+    check("ASCII 数字判定", af.is_ascii_digits("123456"))
+    check("全角数字不算 ASCII 数字", not af.is_ascii_digits("１２３"))
+    check("身份证号末位 X 合法", af.is_id_card("11010119900307123X"))
+    check("短号码不是身份证号", not af.is_id_card("1234567890"))
+
+
+def main():
+    print("=" * 60)
+    print("auto_fill 纯逻辑单元测试")
+    print("=" * 60)
+    for func in (test_normalize_text, test_match_exact, test_classify_label_word,
+                 test_find_label_five_fields, test_used_words_not_reused,
+                 test_duplicate_box_rejected, test_helpers):
+        print("\n-- %s" % func.__name__)
+        func()
+    print("\n" + "=" * 60)
+    print("通过 %d 项，失败 %d 项" % (len(_PASSED), len(_FAILED)))
+    if _FAILED:
+        print("失败项：" + "、".join(_FAILED))
+        return 1
+    print("全部通过。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

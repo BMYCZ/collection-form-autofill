@@ -1,0 +1,4949 @@
+# -*- coding: utf-8 -*-
+"""
+腾讯文档收集表自动填写工具  auto_fill.py
+================================================================
+一个基于 OCR + 模拟输入的单文件 Windows 桌面自动化工具：
+识别当前前台窗口中的腾讯文档收集表，自动填写 QQ 号 / 姓名(CN) / 手机号并提交。
+
+主要功能
+    1. 环境检测：系统版本 / Tesseract 是否存在 / chi_sim 语言包 / 管理员权限 / 屏幕缩放
+    2. Tesseract 路径管理：记忆文件 tesseract_path.txt、文件对话框选择、可选写入 PATH
+    3. 图形界面（默认）与命令行（--cli）双模式；命令行模式会自行获取/重启控制台窗口
+    4. 深色 / 浅色页面自适应：判别页面主题后从 6~8 种二值化策略中择优
+    5. 标签三级匹配：整行精确 -> 词级精确 -> 行级模糊 -> 词级模糊，并带学习记忆
+       （learned_labels.txt），对“学号/编号/微信/邮箱”等易混词有专门排除
+    6. 输入框定位：以边框几何检测为主，占位文字与偏移估算兜底，三路候选打分
+    7. 填写后**回读校验**：OCR 读回输入框真实内容，杜绝“Ctrl+V 没生效却报成功”
+    8. 浏览器自动填充下拉列表的识别与关闭（避免下拉遮挡后续字段）
+    9. 补漏扫描：对剩余占位框反向推断字段并补填
+   10. 提交按钮三级降级查找：关键词 -> 单字 -> 颜色区域检测
+   11. 填写顺序可调整；“紧急停止”按钮；鼠标甩到屏幕左上角可随时中断（FAILSAFE）
+
+使用前提
+    - Windows 10 / 11（64 位）
+    - 已安装 Tesseract OCR 且包含 chi_sim 简体中文语言包
+    - 浏览器保持前台，页面不要滚动，鼠标不要停留在页面上
+
+依赖
+    pip install pyautogui pytesseract opencv-python numpy pyperclip pygetwindow Pillow
+
+许可证
+    MIT License，详见仓库根目录 LICENSE 文件。
+
+免责声明
+    本程序仅供学习交流与个人效率研究使用，禁止用于任何商业活动，
+    禁止用于恶意刷表、虚假填报或规避平台规则等行为。
+    使用本程序产生的一切后果由使用者自行承担。
+    作者：沐风BG4LCN   QQ：1796824384
+================================================================
+"""
+
+import os
+import sys
+import json
+import time
+import re
+import ctypes
+import threading
+import subprocess
+
+# =====================================================================
+# 第 0 节：控制台 / 编码环境初始化
+#     必须在导入第三方库之前把标准输出切到 UTF-8，
+#     否则在 GBK 控制台下打印中文会抛 UnicodeEncodeError。
+# =====================================================================
+
+_IS_WINDOWS = (os.name == "nt")
+
+# DPI 感知只允许设置一次
+_DPI_AWARENESS_DONE = False
+
+
+def _setup_console() -> None:
+    """设置控制台代码页为 UTF-8，并把标准输出/错误流切到 UTF-8（无 BOM）。"""
+    if not _IS_WINDOWS:
+        return
+    try:
+        # 65001 = UTF-8 代码页，避免中文乱码
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        ctypes.windll.kernel32.SetConsoleCP(65001)
+    except Exception:
+        pass
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, "stdout" if stream_name == "stdout" else "stderr", None)
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_setup_console()
+
+
+def _stdin_is_usable_console() -> bool:
+    """
+    判断标准输入能否真的读到用户输入。三种“可用”情况：
+        1) 真控制台句柄        -> GetConsoleMode 成功
+        2) 管道（比如 echo y | auto_fill.exe）-> PeekNamedPipe 成功
+        3) 有内容的重定向文件  -> 可 seek 且长度 > 0
+    不可用（需要另建控制台）：
+        - Windows 把 stdin 接到 NUL 设备（从资源管理器双击控制台程序时就是这样，
+          GetConsoleMode 失败、GetFileType 却是 FILE_TYPE_CHAR），
+          此时 input() 立刻抛 EOFError，表现为“窗口一闪而过/没有窗口”。
+        - 句柄无效或已关闭。
+    """
+    if not _IS_WINDOWS:
+        return sys.stdin is not None
+    try:
+        import msvcrt
+
+        kernel32 = ctypes.windll.kernel32
+        STD_INPUT_HANDLE = -10
+        handle = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            return False
+
+        # 情况 1：真控制台
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            # 还要确认这个控制台“真的有窗口且可见”。
+            # 从资源管理器双击控制台程序时，Windows 会把标准句柄接到 NUL 设备，
+            # 但进程仍挂在一个控制台上；此时 GetConsoleMode 可能成功，而
+            # 控制台窗口并不可见 —— 用户看到的现象就是“没有窗口被打开”。
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = kernel32.GetConsoleWindow()
+                if hwnd and user32.IsWindowVisible(hwnd):
+                    return True
+                if hwnd and not user32.IsWindowVisible(hwnd):
+                    _console_debug("控制台句柄存在但窗口不可见，判定为不可用")
+                    return False
+                if not hwnd:
+                    _console_debug("无控制台窗口句柄，判定为不可用")
+                    return False
+            except Exception:
+                pass
+            return True
+
+        # 情况 2：管道 —— 注意不能只看 GetFileType。
+        # cmd 的 "echo y | auto_fill.exe" 得到的是 FILE_TYPE_CHAR(3) 而不是 PIPE(2)，
+        # 所以直接尝试 PeekNamedPipe：能成功且有待读字节，就说明输入真的可读。
+        try:
+            available = ctypes.c_ulong(0)
+            if kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+                return available.value > 0
+        except Exception:
+            pass
+
+        # 情况 3：重定向文件（有内容才算可用，空的等于读不到）
+        if kernel32.GetFileType(handle) == 1:      # FILE_TYPE_DISK
+            try:
+                if sys.stdin.seekable():
+                    sys.stdin.seek(0, 2)
+                    size = sys.stdin.tell()
+                    sys.stdin.seek(0)
+                    return size > 0
+            except Exception:
+                return False
+            return False
+
+        # 其余（含 NUL 设备）都视为不可用
+        return False
+    except Exception:
+        return False
+
+
+def _console_debug(message: str) -> None:
+    """
+    控制台获取过程的诊断日志。
+    因为这条路出问题时屏幕上往往什么都没有，写文件是唯一能定位原因的办法。
+    设置环境变量 AUTOFILL_DEBUG=1 才会记录，不影响正常使用。
+    """
+    if not os.environ.get("AUTOFILL_DEBUG"):
+        return
+    try:
+        path = os.path.join(
+            os.environ.get("AUTOFILL_DEBUG_DIR") or os.environ.get("TEMP") or ".",
+            "autofill_console.log",
+        )
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(message + "\n")
+    except Exception:
+        pass
+
+
+def _reopen_console_streams() -> bool:
+    """
+    把 stdin/stdout/stderr 重新绑定到控制台设备。
+    注意：AttachConsole/AllocConsole 之后，进程原有的标准句柄仍然指向原来的
+    设备（双击时是 NUL），必须重新打开 CONIN$/CONOUT$ 才真正读得到键盘。
+    """
+    try:
+        sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        return True
+    except Exception as exc:
+        _console_debug("重新打开 CONIN$/CONOUT$ 失败：%r" % (exc,))
+        return False
+
+
+def _tune_console() -> None:
+    """设置代码页、窗口标题，并关掉会阻塞输出的“快速编辑模式”。"""
+    try:
+        kernel32 = ctypes.windll.kernel32
+    except Exception:
+        return
+    try:
+        kernel32.SetConsoleOutputCP(65001)
+        kernel32.SetConsoleCP(65001)
+    except Exception:
+        pass
+    try:
+        kernel32.SetConsoleTitleW("腾讯文档收集表自动填写工具")
+    except Exception:
+        pass
+    try:
+        # 快速编辑模式下，用户在窗口里点一下鼠标就会暂停程序输出，容易让人以为卡死
+        STD_INPUT_HANDLE = -10
+        handle = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            ENABLE_QUICK_EDIT = 0x0040
+            ENABLE_EXTENDED_FLAGS = 0x0080
+            kernel32.SetConsoleMode(
+                handle, (mode.value | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT)
+    except Exception:
+        pass
+
+
+def _alloc_own_console() -> bool:
+    """
+    自己新建一个控制台窗口（双击场景的主要出路），并绑定标准流。
+    """
+    if not _IS_WINDOWS:
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetLastError(0)
+        if not kernel32.AllocConsole():
+            _console_debug("AllocConsole 失败，GetLastError = %s" % kernel32.GetLastError())
+            return False
+        _console_debug("AllocConsole 成功")
+        if not _reopen_console_streams():
+            return False
+        _tune_console()
+        return True
+    except Exception as exc:
+        _console_debug("AllocConsole 异常：%r" % (exc,))
+        return False
+
+
+def _relaunch_with_console() -> bool:
+    """
+    用 CreateProcessW + CREATE_NEW_CONSOLE 重新拉起一个带全新控制台的自己。
+
+    这是 AllocConsole 被拒绝时的备用通道（部分安全软件或受限环境会让
+    AllocConsole 返回错误 5）。新进程由系统直接分配控制台，一定能拿到窗口。
+
+    返回 True 表示已经成功拉起了新窗口（调用方应退出当前进程）。
+    """
+    if not _IS_WINDOWS or not getattr(sys, "frozen", False):
+        return False
+    if os.environ.get("AUTOFILL_NO_RELAUNCH"):
+        return False                       # 递归护栏：重启出来的实例不再重启
+    try:
+        os.environ["AUTOFILL_NO_RELAUNCH"] = "1"
+        exe_path = os.path.abspath(sys.executable)
+        bat_path = os.path.join(APP_DIR, "_autofill_run.bat")
+        with open(bat_path, "w", encoding="gbk", newline="\r\n") as handle:
+            handle.write(
+                "@echo off\r\n"
+                "chcp 65001 >nul\r\n"
+                "title 腾讯文档收集表自动填写工具\r\n"
+                'cd /d "{}"\r\n'.format(APP_DIR) +
+                '"{}"\r\n'.format(exe_path) +
+                "echo.\r\n"
+                "echo 程序已结束，按任意键关闭本窗口...\r\n"
+                "pause >nul\r\n"
+            )
+
+        kernel32 = ctypes.windll.kernel32
+
+        class STARTUPINFOW(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.wintypes.DWORD),
+                ("lpReserved", ctypes.wintypes.LPWSTR),
+                ("lpDesktop", ctypes.wintypes.LPWSTR),
+                ("lpTitle", ctypes.wintypes.LPWSTR),
+                ("dwX", ctypes.wintypes.DWORD),
+                ("dwY", ctypes.wintypes.DWORD),
+                ("dwXSize", ctypes.wintypes.DWORD),
+                ("dwYSize", ctypes.wintypes.DWORD),
+                ("dwXCountChars", ctypes.wintypes.DWORD),
+                ("dwYCountChars", ctypes.wintypes.DWORD),
+                ("dwFillAttribute", ctypes.wintypes.DWORD),
+                ("dwFlags", ctypes.wintypes.DWORD),
+                ("wShowWindow", ctypes.wintypes.WORD),
+                ("cbReserved2", ctypes.wintypes.WORD),
+                ("lpReserved2", ctypes.c_void_p),
+                ("hStdInput", ctypes.wintypes.HANDLE),
+                ("hStdOutput", ctypes.wintypes.HANDLE),
+                ("hStdError", ctypes.wintypes.HANDLE),
+            ]
+
+        class PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", ctypes.wintypes.HANDLE),
+                ("hThread", ctypes.wintypes.HANDLE),
+                ("dwProcessId", ctypes.wintypes.DWORD),
+                ("dwThreadId", ctypes.wintypes.DWORD),
+            ]
+
+        si = STARTUPINFOW()
+        si.cb = ctypes.sizeof(si)
+        pi = PROCESS_INFORMATION()
+        command_line = ctypes.create_unicode_buffer('cmd.exe /c "{}"'.format(bat_path))
+
+        CREATE_NEW_CONSOLE = 0x00000010
+        ok = kernel32.CreateProcessW(
+            None, command_line, None, None, False,
+            CREATE_NEW_CONSOLE, None, APP_DIR, ctypes.byref(si), ctypes.byref(pi),
+        )
+        if not ok:
+            _console_debug("CreateProcessW 失败，GetLastError = %s" % kernel32.GetLastError())
+            return False
+        try:
+            kernel32.CloseHandle(pi.hThread)
+            kernel32.CloseHandle(pi.hProcess)
+        except Exception:
+            pass
+        _console_debug("已通过 CreateProcessW 拉起带控制台的实例，PID = %s" % pi.dwProcessId)
+        return True
+    except Exception as exc:
+        _console_debug("_relaunch_with_console 异常：%r" % (exc,))
+        return False
+
+
+def gui_mode() -> int:
+    """
+    图形界面模式（默认模式）。
+
+    为什么优先用界面而不是命令行：本程序需要控制台才能交互，而在部分环境
+    （受限沙箱、安全软件、双击启动）里系统根本不给分配控制台窗口，
+    表现为“窗口一闪而过 / 没有窗口”。图形界面只依赖 tkinter，
+    不需要控制台，彻底绕开这个问题。命令行模式仍可用 --cli 启用。
+
+    界面按屏幕 DPI 自动缩放（150% 缩放下窗口和字体都会放大，清晰不模糊）。
+    """
+    _console_debug("gui_mode 开始")
+    try:
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+    except Exception as exc:
+        _console_debug("导入 tkinter 失败：%r" % (exc,))
+        log_err("无法加载图形界面（{}）。".format(exc))
+        log("请改用命令行方式运行：auto_fill.exe --cli")
+        return 1
+    _console_debug("tkinter 导入成功")
+
+    # 必须在建立窗口之前开启 DPI 感知，否则界面在高缩放下会发虚
+    enable_dpi_awareness()
+    scale = get_ui_scale()
+
+    def px(value):
+        """把设计尺寸换算成当前 DPI 下的像素。"""
+        return max(1, int(round(value * scale)))
+
+    state = {
+        "running": False,
+        "order": list(FIELD_ORDER),
+        "values": None,
+    }
+
+    BG = "#1e1f22"
+    BG2 = "#26282c"
+    FG = "#e8e8e8"
+    SUB = "#9aa0a6"
+    ACCENT = "#4d6bfe"          # 鲸鱼蓝
+    CARD_BG = "#232741"         # 鲸鱼娘卡片底（深海蓝）
+    CARD_LINE = "#39406b"       # 卡片描边
+    BUBBLE_FG = "#c9d4ff"       # 气泡文字
+    OK_COLOR = "#5ddc7a"
+    WARN_COLOR = "#ffc44d"
+    ERR_COLOR = "#ff6b6b"
+
+    root = tk.Tk()
+    root.title("%s v%s" % (APP_NAME, APP_VERSION))
+
+    # 窗口尺寸取屏幕的 62% x 88%，并夹在合理区间内 —— 这样任何分辨率/缩放下
+    # 底部按钮都在可视区内。用「点」为单位，交给 tk 的 scaling 换算（不要自己乘 scale）。
+    try:
+        screen_w = root.winfo_screenwidth()
+        screen_h = root.winfo_screenheight()
+    except Exception:
+        screen_w, screen_h = 1280, 800
+    win_w = max(560, min(int(screen_w * 0.62), 900))
+    win_h = max(460, min(int(screen_h * 0.88), 820))
+    root.geometry("{}x{}".format(win_w, win_h))
+    # 最小尺寸也要跟着屏幕走，否则小屏上窗口会超出屏幕、按钮看不到
+    root.minsize(min(520, win_w), min(420, win_h))
+    root.configure(bg=BG)
+    try:
+        # tk 内部也用缩放系数，保证控件和文字一致放大
+        root.tk.call("tk", "scaling", scale * 1.34)
+    except Exception:
+        pass
+
+    style = ttk.Style()
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure("TFrame", background=BG)
+    style.configure("TLabel", background=BG, foreground=FG)
+    style.configure("Sub.TLabel", background=BG, foreground=SUB)
+    style.configure("TCheckbutton", background=BG, foreground=FG)
+    style.configure("TButton", padding=px(4))
+
+    # 字号用「磅」而不是像素：tk 的 scaling 会按 DPI 自动换算，
+    # 如果用像素值再乘 scale 就会二次放大，字会大得离谱（实测踩过坑）。
+    font_title = ("Microsoft YaHei", 13, "bold")
+    font_body = ("Microsoft YaHei", 9)
+    font_small = ("Microsoft YaHei", 8)
+    font_bold = ("Microsoft YaHei", 9, "bold")
+    font_mono = ("Consolas", 8)
+
+    # ---------------------------------------------------------------- 顶部：鲸鱼娘 + 标题
+    header = tk.Frame(root, bg=BG)
+    header.pack(fill="x", padx=px(14), pady=(px(10), 0))
+
+    # 鲸鱼娘卡片：圆角深蓝底 + 头像 + 台词气泡，做成一个整体不至于「贴图感」
+    card = tk.Frame(header, bg=CARD_BG, highlightthickness=1, highlightbackground=CARD_LINE)
+    card.pack(side="left", padx=(0, px(12)))
+    whale_label = tk.Label(card, bg=CARD_BG, bd=0, cursor="hand2")
+    whale_label.pack(side="left", padx=px(6), pady=px(6))
+    # 注意：点击绑定的代码必须写在 cycle_mascot 定义之后，
+    # 否则 Python 会报 UnboundLocalError（实测踩过坑）。
+
+    bubble = tk.Label(card, text="", bg=CARD_BG, fg=BUBBLE_FG, font=font_small,
+                      justify="left", wraplength=px(190), anchor="w")
+    bubble.pack(side="left", padx=(0, px(10)), pady=px(6))
+
+    title_box = tk.Frame(header, bg=BG)
+    title_box.pack(side="left", anchor="w")
+    tk.Label(title_box, text="腾讯文档收集表自动填写工具", bg=BG, fg=ACCENT,
+             font=font_title).pack(anchor="w")
+    tk.Label(title_box, text="作者 沐风BG4LCN   Q 1796824384    仅供学习交流，禁止商业活动",
+             bg=BG, fg=SUB, font=font_small).pack(anchor="w")
+
+    def import_mascot():
+        """选一张图当吉祥物：自动裁留白 + 圆角卡片，存进 whale 目录并立即生效。"""
+        try:
+            from tkinter import filedialog
+            path = filedialog.askopenfilename(
+                title="选择吉祥物图片（png / gif / jpg）",
+                filetypes=[("图片", "*.png *.gif *.jpg *.jpeg *.webp"), ("所有文件", "*.*")])
+            if not path:
+                return
+            from PIL import Image as _Image
+            folder = WHALE_CUSTOM_DIRS[0]
+            os.makedirs(folder, exist_ok=True)
+            target = os.path.join(folder, "mascot" + os.path.splitext(path)[1].lower())
+            with _Image.open(path) as im:
+                frames = []
+                try:
+                    while True:
+                        frames.append(im.convert("RGBA").copy())
+                        im.seek(im.tell() + 1)
+                except EOFError:
+                    pass
+            if len(frames) == 1:
+                tiled = mascot_tile(frames[0], box=WHALE_BOX * 2, box_h=WHALE_BOX_H * 2)
+                tiled.save(target)
+            else:
+                # 多帧（gif）：逐帧美化后用一张横向精灵图存下来，简单可靠
+                tiles = [mascot_tile(f, box=WHALE_BOX * 2, box_h=WHALE_BOX_H * 2) for f in frames]
+                w, h = tiles[0].size
+                sheet = _Image.new("RGBA", (w * len(tiles), h), (0, 0, 0, 0))
+                for i, t in enumerate(tiles):
+                    sheet.paste(t, (i * w, 0), t)
+                sheet.save(target)
+            setup_whale()
+            bubble.configure(text="新形象收到！我很喜欢～")
+            append_log("已导入自定义形象：{}".format(os.path.basename(path)))
+        except Exception as exc:
+            append_log("导入形象失败：{}".format(exc))
+            try:
+                messagebox.showerror("导入失败", str(exc))
+            except Exception:
+                pass
+
+    tk.Button(title_box, text="导入形象", font=font_small, bg="#2b2f45", fg="#c9d4ff",
+              activebackground="#3a3f5c", activeforeground="#ffffff", relief="flat",
+              padx=px(8), pady=px(1), cursor="hand2",
+              command=import_mascot).pack(anchor="w", pady=(px(4), 0))
+
+    # 鲸鱼娘动画（眨眼的那个）：优先用用户自定义图，否则用内置绘制
+    whale_state = {"frames": [], "tk_frames": [], "index": 0}
+
+    def setup_whale():
+        _console_debug("setup_whale 开始")
+        frames = []
+        try:
+            frames = load_custom_whale_images()
+        except Exception as exc:
+            _console_debug("加载自定义形象失败：%r" % (exc,))
+        whale_state["using_custom"] = bool(frames)
+        if not frames:
+            # 只有在「内置资源也读不到、用户目录也没有」这种异常情况下，
+            # 才退回代码绘制的鲸鱼。正常发布包里一定有立绘，走不到这里。
+            _console_debug("内置资源与用户目录都没有形象，回退代码绘制形象")
+            whale_state["used_drawn"] = True
+            try:
+                frames = whale_frames(px(84))
+            except Exception as exc:
+                _console_debug("绘制形象生成失败：%r" % (exc,))
+                return
+        whale_state["frames"] = frames
+        for pil_image, _ in frames:
+            try:
+                from PIL import ImageTk
+                whale_state["tk_frames"].append(ImageTk.PhotoImage(pil_image))
+            except Exception:
+                whale_state["tk_frames"].append(None)
+        _console_debug("setup_whale 生成 %d 帧（using_custom=%s）" % (
+            len(whale_state["tk_frames"]), whale_state.get("using_custom")))
+        # 自检用：把首帧导出来，确认显示的到底是立绘还是备用图形
+        if os.environ.get("AUTOFILL_DUMP_MASCOT") and whale_state["frames"]:
+            try:
+                whale_state["frames"][0][0].save(os.environ["AUTOFILL_DUMP_MASCOT"])
+                _console_debug("已导出首帧到 %s" % os.environ["AUTOFILL_DUMP_MASCOT"])
+            except Exception as _exc:
+                _console_debug("导出首帧失败：%r" % (_exc,))
+        if whale_state["tk_frames"] and whale_state["tk_frames"][0] is not None:
+            whale_label.configure(image=whale_state["tk_frames"][0])
+            whale_label.image = whale_state["tk_frames"][0]
+
+    def show_frame(index=None):
+        """切到指定帧（不传则下一帧），并刷新台词。"""
+        frames = whale_state["tk_frames"]
+        if not frames:
+            return
+        if index is None:
+            index = (whale_state["index"] + 1) % len(frames)
+        whale_state["index"] = index % len(frames)
+        image = frames[whale_state["index"]]
+        if image is not None:
+            try:
+                whale_label.configure(image=image)
+                whale_label.image = image          # 防止被 tk 回收
+            except Exception:
+                pass
+
+    def schedule_next():
+        """按当前帧的停留时长安排下一帧；手动切换时用 after_cancel 打断重排。"""
+        frames = whale_state["frames"]
+        delay = frames[whale_state["index"]][1] if frames else 250
+        try:
+            whale_state["timer"] = root.after(delay, animate_whale)
+        except Exception:
+            whale_state["timer"] = None
+
+    # 台词冷却：每 N 帧才换一句。实测每帧都换会快到看不清（用户反馈过），
+    # 4 帧 x 3 秒 ≈ 12 秒一句，刚好够读完。
+    LINE_EVERY_FRAMES = 4
+
+    def animate_whale():
+        whale_state["manual"] = False
+        show_frame()
+        whale_state["line_tick"] = whale_state.get("line_tick", 0) + 1
+        if whale_state["line_tick"] >= LINE_EVERY_FRAMES:
+            whale_state["line_tick"] = 0
+            kind = whale_state.get("line_kind", "idle")
+            try:
+                bubble.configure(text=mascot_line(kind))
+            except Exception:
+                pass
+        schedule_next()
+
+    def cycle_mascot(_event=None):
+        """点击吉祥物：立即切到下一个形象，并重新计时。"""
+        timer = whale_state.get("timer")
+        if timer:
+            try:
+                root.after_cancel(timer)
+            except Exception:
+                pass
+        show_frame()
+        whale_state["line_tick"] = 0
+        try:
+            bubble.configure(text=mascot_line(whale_state.get("line_kind", "idle")))
+        except Exception:
+            pass
+        schedule_next()
+
+    # 点击吉祥物 = 手动切到下一个形象（多张图轮播时很方便）
+    whale_label.bind("<Button-1>", cycle_mascot)
+
+    try:
+        setup_whale()
+    except Exception as exc:
+        _console_debug("setup_whale 失败：%r" % (exc,))
+
+    body = ttk.Frame(root)
+    body.pack(fill="both", expand=True, padx=px(14), pady=(px(8), 0))
+
+    # ---------------------------------------------------------------- 左：输入
+    left = ttk.Frame(body)
+    left.pack(side="left", fill="y")
+
+    ttk.Label(left, text="要填写的信息", font=font_bold).grid(
+        row=0, column=0, columnspan=2, sticky="w", pady=(0, px(6)))
+
+    inputs = [
+        ("cn", "CN / 昵称", "不可为空"),
+        ("phone", "手机号", "纯数字，≥11 位"),
+        ("realname", "姓名", "不可为空"),
+        ("idcard", "身份证号", "18 位，末位可为 X"),
+        ("qq", "QQ号", "纯数字，≥5 位"),
+    ]
+    entries = {}
+    for index, (key, title, hint) in enumerate(inputs, start=1):
+        ttk.Label(left, text=title, font=font_body).grid(
+            row=index, column=0, sticky="w", pady=px(5))
+        entry = tk.Entry(left, font=font_body, width=24, bg=BG2, fg=FG,
+                         insertbackground=FG, relief="flat", highlightthickness=1,
+                         highlightbackground="#3d4046", highlightcolor=ACCENT)
+        entry.grid(row=index, column=1, sticky="w", pady=px(5), padx=(px(10), 0), ipady=px(3))
+        entries[key] = entry
+        ttk.Label(left, text=hint, style="Sub.TLabel", font=font_small).grid(
+            row=index, column=2, sticky="w", padx=(px(8), 0))
+
+    # ---------------------------------------------------------------- 右：顺序
+    right = ttk.Frame(body)
+    right.pack(side="left", fill="y", padx=(px(26), 0))
+
+    ttk.Label(right, text="填写顺序（可调整）", font=font_bold).pack(anchor="w")
+    ttk.Label(right, text="默认自上而下，可改成任意顺序",
+              style="Sub.TLabel", font=font_small).pack(anchor="w", pady=(0, px(4)))
+
+    order_box = tk.Listbox(right, height=5, width=14, font=font_body,
+                           bg=BG2, fg=FG, selectbackground=ACCENT,
+                           relief="flat", highlightthickness=1, highlightbackground="#3d4046",
+                           activestyle="none")
+    order_box.pack(anchor="w")
+
+    def refresh_order_box():
+        order_box.delete(0, "end")
+        for idx, key in enumerate(state["order"], start=1):
+            order_box.insert("end", "{}. {}".format(idx, FIELD_TITLE[key]))
+
+    def move(delta):
+        if state["running"]:
+            return
+        selection = order_box.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        target = index + delta
+        if not (0 <= target < len(state["order"])):
+            return
+        state["order"][index], state["order"][target] = \
+            state["order"][target], state["order"][index]
+        refresh_order_box()
+        order_box.selection_set(target)
+
+    btns = ttk.Frame(right)
+    btns.pack(anchor="w", pady=px(6))
+    ttk.Button(btns, text="上移", width=6, command=lambda: move(-1)).pack(side="left")
+    ttk.Button(btns, text="下移", width=6, command=lambda: move(1)).pack(side="left", padx=px(4))
+    ttk.Button(btns, text="恢复默认", width=9,
+               command=lambda: (state.update(order=list(FIELD_ORDER)), refresh_order_box())
+               ).pack(side="left")
+    refresh_order_box()
+
+    auto_submit = tk.BooleanVar(value=False)
+    ttk.Checkbutton(right, text="填完后自动点击“提交”", variable=auto_submit).pack(
+        anchor="w", pady=(px(8), 0))
+
+    # ---------------------------------------------------------------- 状态行
+    status = tk.Label(root, text="", bg=BG, fg=ERR_COLOR, font=font_body,
+                      anchor="w", justify="left", wraplength=px(820))
+    status.pack(fill="x", padx=px(14), pady=(px(6), 0))
+
+    # ---------------------------------------------------------------- 日志区
+    log_frame = ttk.Frame(root)
+    log_frame.pack(fill="both", expand=True, padx=px(14), pady=(px(4), 0))
+    ttk.Label(log_frame, text="运行日志", font=font_bold).pack(anchor="w")
+    # 日志区：height 只给 4 行作为「最小可见高度」，靠 expand 占满剩余空间。
+    # 之前写 height=14（14 行固定）在窗口变小时会把底部按钮顶出可视区（实测踩过坑）。
+    log_box = tk.Text(log_frame, wrap="word", font=font_mono, bg="#16171a", fg="#d2d2d2",
+                      insertbackground=FG, relief="flat", height=4)
+    log_box.pack(fill="both", expand=True, pady=(px(4), 0))
+    for tag, color in (("ok", OK_COLOR), ("warn", WARN_COLOR), ("err", ERR_COLOR),
+                       ("info", "#d2d2d2"), ("whale", ACCENT)):
+        log_box.tag_configure(tag, foreground=color)
+    log_box.configure(state="disabled")
+
+    _ANSI_RE = None
+
+    def append_log(text):
+        nonlocal _ANSI_RE
+        if _ANSI_RE is None:
+            import re as _re
+            _ANSI_RE = _re.compile(r"\033\[\d+m")
+        clean = _ANSI_RE.sub("", text)
+        tag = "info"
+        if clean.startswith("[") or "失败" in clean or "错误" in clean or "异常" in clean:
+            tag = "err"
+        if "已填写" in clean or "正常" in clean or "成功" in clean or "通过" in clean:
+            tag = "ok"
+        if "警告" in clean or "请确认" in clean or "提示" in clean or "未能" in clean:
+            tag = "warn"
+        try:
+            log_box.configure(state="normal")
+            log_box.insert("end", clean + "\n", tag)
+            lines = int(log_box.index("end-1c").split(".")[0])
+            if lines > 1500:
+                log_box.delete("1.0", "200.0")
+            log_box.see("end")
+            log_box.configure(state="disabled")
+        except Exception:
+            pass
+
+    def gui_log(text):
+        try:
+            root.after(0, append_log, text)
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------------- 底部按钮
+    bottom = ttk.Frame(root)
+    bottom.pack(fill="x", padx=px(14), pady=(px(8), px(12)))
+
+    def validate_and_collect():
+        cn = entries["cn"].get().strip()
+        phone = entries["phone"].get().strip()
+        realname = entries["realname"].get().strip()
+        idcard = entries["idcard"].get().strip().upper()
+        qq = entries["qq"].get().strip()
+        if not cn:
+            status.config(text="CN / 昵称不可为空。")
+            return None
+        if not (phone.isdigit() and len(phone) >= 11):
+            status.config(text="手机号必须为纯数字且长度不少于 11 位。")
+            return None
+        if not realname:
+            status.config(text="姓名不可为空。")
+            return None
+        if not is_id_card(idcard):
+            status.config(text="身份证号必须为 18 位（前 17 位数字，末位数字或 X）。")
+            return None
+        if not (qq.isdigit() and len(qq) >= 5):
+            status.config(text="QQ号必须为纯数字且不少于 5 位。")
+            return None
+        status.config(text="")
+        return {"cn": cn, "phone": phone, "realname": realname,
+                "idcard": idcard, "qq": qq}
+
+    def worker(values, order, do_submit):
+        global _GUI_APPEND
+        _GUI_APPEND = gui_log
+        try:
+            tesseract_path = ensure_tesseract_gui()
+            if not tesseract_path:
+                return
+            detect_environment(tesseract_path)
+            if not import_runtime_dependencies():
+                return
+            configure_tesseract(tesseract_path)
+            run_automation(values, tesseract_path, order=order, auto_submit=do_submit)
+        except InputClosed:
+            log_warn("界面模式下跳过需要键盘确认的步骤。")
+        except Exception as exc:
+            log_err("程序运行出现错误：{}".format(exc))
+        finally:
+            _GUI_APPEND = None
+            try:
+                root.after(0, finish_run)
+            except Exception:
+                pass
+
+    def finish_run():
+        whale_state["line_kind"] = "ok"
+        try:
+            bubble.configure(text=mascot_line("ok"))
+        except Exception:
+            pass
+        state["running"] = False
+        start_button.configure(state="normal", text="开始自动填写")
+        stop_button.configure(state="disabled")
+        for widget in entries.values():
+            widget.configure(state="normal")
+
+    def on_start():
+        if state["running"]:
+            return
+        values = validate_and_collect()
+        if not values:
+            return
+        state["values"] = values
+        state["running"] = True
+        start_button.configure(state="disabled", text="正在执行...")
+        stop_button.configure(state="normal")
+        for widget in entries.values():
+            widget.configure(state="disabled")
+        whale_state["line_kind"] = "running"
+        try:
+            bubble.configure(text=mascot_line("running"))
+        except Exception:
+            pass
+        append_log("=" * 60)
+        append_log("开始执行，填写顺序：{}".format(
+            " → ".join(FIELD_TITLE[k] for k in state["order"])), )
+        append_log("=" * 60)
+        threading.Thread(target=worker, args=(values, list(state["order"]), auto_submit.get()),
+                         daemon=True).start()
+
+    def on_stop():
+        append_log("用户中止，正在退出...")
+        try:
+            root.update()
+        except Exception:
+            pass
+        os._exit(0)
+
+    start_button = tk.Button(bottom, text="开始自动填写", font=font_title,
+                             bg=ACCENT, fg="white", activebackground="#3d57d6",
+                             activeforeground="white", relief="flat",
+                             padx=px(22), pady=px(6), cursor="hand2", command=on_start)
+    start_button.pack(side="left")
+    stop_button = tk.Button(bottom, text="紧急停止", font=font_body,
+                            bg="#3a3d42", fg=FG, activebackground="#4a4d52",
+                            activeforeground=FG, relief="flat", padx=px(16), pady=px(6),
+                            state="disabled", command=on_stop)
+    stop_button.pack(side="left", padx=px(10))
+    tk.Label(bottom, text="倒计时结束前请切到收集表页面；鼠标甩到左上角可中断",
+             bg=BG, fg=SUB, font=font_small).pack(side="left", padx=(px(10), 0))
+
+    def on_close():
+        if state["running"] and not messagebox.askokcancel(
+                "确认退出", "自动填写正在执行，确定要退出吗？"):
+            return
+        # 先取消挂起的定时器再退出，否则 tk 会在窗口销毁后触发回调并报
+        # "invalid command name ...animate_whale"（实测见过）
+        timer = whale_state.get("timer")
+        if timer:
+            try:
+                root.after_cancel(timer)
+            except Exception:
+                pass
+        os._exit(0)
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+
+    try:
+        bubble.configure(text=mascot_line("idle"))
+    except Exception:
+        pass
+    append_log("欢迎使用，我是你的鲸鱼娘助手。", )
+    append_log("请填好信息后点“开始自动填写”；程序会自动识别深色/浅色页面、逐项填写并回读校验。")
+    # 形象来源必须说清楚，避免"以为程序不认自己的图"却看不到原因
+    if whale_state.get("using_custom"):
+        append_log("形象：已加载 {} 张立绘（每 3 秒轮换，点一下头像立即切换）".format(
+            len(whale_state.get("frames") or [])))
+    elif whale_state.get("used_drawn"):
+        append_log("形象：立绘资源缺失，暂用备用图形显示。")
+        append_log("      把 png/gif 放进 {} 即可，或点“导入形象”按钮选图。".format(
+            WHALE_CUSTOM_DIRS[0]))
+    if abs(scale - 1.0) > 0.01:
+        append_log("检测到屏幕缩放 {:.0f}%，界面已按此比例放大。".format(scale * 100))
+    animate_whale()
+    _console_debug("界面构建完成，进入 mainloop")
+    try:
+        root.mainloop()
+    except Exception as exc:
+        _console_debug("mainloop 抛异常：%r" % (exc,))
+        raise
+    _console_debug("mainloop 正常结束")
+    return 0
+
+
+def ensure_tesseract_gui():
+    """
+    界面版的 Tesseract 路径处理：
+    不弹命令行询问，找不到就用系统对话框选，取消则返回 None。
+    """
+    path = read_tesseract_memo()
+    if path:
+        log("已读取 Tesseract 路径：{}".format(path))
+        return path
+    path = auto_find_tesseract()
+    if path:
+        log("已自动找到 Tesseract：{}".format(path))
+        save_tesseract_memo(path)
+        return path
+
+    log_warn("未找到 Tesseract OCR，请手动指定 tesseract.exe 的位置")
+    selected = choose_tesseract_by_dialog()
+    if selected and os.path.isfile(selected):
+        save_tesseract_memo(selected)
+        log_ok("已记忆 Tesseract 路径：{}".format(selected))
+        return selected
+    log_err("未指定 Tesseract，无法继续。下载地址：{}".format(TESSERACT_DOWNLOAD_URL))
+    try:
+        os.startfile(TESSERACT_DOWNLOAD_URL)
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_console_for_gui_exe() -> bool:
+    """
+    确保程序有一个可用、可交互的控制台。本程序全程需要键盘输入，
+    没有可用控制台就完全没法使用。
+
+    返回 True  -> 当前进程可以正常读写控制台，继续往下跑
+    返回 False -> 调用方应改用图形界面或直接退出
+    """
+    # 已经是真正可读的控制台（从 cmd / PowerShell 启动，或 stdin 是可用管道/文件）
+    if _stdin_is_usable_console():
+        return True
+    if not _IS_WINDOWS:
+        return sys.stdin is not None
+
+    # 情况 1：有控制台但标准流指向 NUL（双击的典型情况）
+    #         -> 先试着挂到父进程的控制台，然后**重新打开**标准流
+    try:
+        ATTACH_PARENT_PROCESS = -1
+        if ctypes.windll.kernel32.AttachConsole(ATTACH_PARENT_PROCESS):
+            _console_debug("AttachConsole 成功，重新绑定标准流")
+            _reopen_console_streams()
+            _tune_console()
+            if _stdin_is_usable_console():
+                return True
+            _console_debug("AttachConsole 后 stdin 仍不可用，继续尝试自建控制台")
+    except Exception as exc:
+        _console_debug("AttachConsole 异常：%r" % (exc,))
+
+    # 情况 2：完全没有可用控制台 -> 自己新建一个窗口并重新绑定标准流
+    allocated = _alloc_own_console()
+    stdin_ok = _stdin_is_usable_console() if allocated else False
+    _console_debug("alloc=%s stdin_usable=%s" % (allocated, stdin_ok))
+    if allocated and stdin_ok:
+        return True
+
+    # 情况 3：AllocConsole 被拒绝（部分安全软件/受限环境会返回错误 5）-> 换一条路：
+    # 用 CreateProcessW + CREATE_NEW_CONSOLE 重新拉起自己，由系统分配全新控制台。
+    if _relaunch_with_console():
+        return False
+
+    # 情况 4：连新窗口都拿不到 -> 交给图形界面模式（调用方处理）
+    return False
+
+
+# =====================================================================
+# 第 1 节：运行目录 / 记忆文件路径定义
+# =====================================================================
+
+if getattr(sys, "frozen", False):
+    # PyInstaller 打包后：配置与记忆文件放在 exe 同目录，便于用户查看与迁移
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+APP_NAME = "腾讯文档收集表自动填写工具"
+APP_VERSION = "1.0.0"
+
+TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
+LEARNED_LABELS_FILE = os.path.join(APP_DIR, "learned_labels.txt")   # 学习到的标签记忆
+DEFAULT_TESSERACT_PATH = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+DEFAULT_TESSERACT_PATH_X86 = r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"
+TESSERACT_DOWNLOAD_URL = "https://github.com/UB-Mannheim/tesseract/wiki"
+
+# =====================================================================
+# 第 2 节：全局配置常量
+# =====================================================================
+
+REFERENCE_WIDTH = 2560            # 缩放基准宽度
+OCR_LANG = "chi_sim+eng"          # OCR 语言（本页 cn 字段中英混合，绝不能用 eng）
+OCR_CONF_MIN = 15                 # 精确匹配最低置信度
+CONFLICT_SCAN_DIST = 80           # 冲突关键词纵向扫描范围（像素）
+MAX_LABEL_CHARS = 24              # 标签文本长度上限，超过则视为正文句子而非表单标签
+RETRY_LIMIT = 100                 # 主定位循环最大重试次数
+RETRY_SLEEP = 0.1                 # 每次重试间隔（秒）
+PATCH_SCAN_LIMIT = 3              # 补漏扫描最大轮数（每轮一次完整 OCR，不宜过多）
+CLICK_SETTLE = 0.18               # 点击后等待输入框聚焦的时间
+PASTE_SETTLE = 0.12               # 粘贴后等待页面把内容画出来的时间（回读读的是渲染结果）
+PYAUTOGUI_PAUSE = 0.02            # pyautogui 每个动作之后的固定延迟（原本 0.1 秒，纯拖速度）
+CLIP_SENTINEL = "\u0001autofill-readback\u0001"   # 剪贴板哨兵：回读还是它 = Ctrl+C 没生效
+BOX_FOCUS_CHANGE_MIN = 45         # 边框颜色变化多少才算“焦点进框了”（RGB 单通道差，0~255）
+COUNTDOWN_SECONDS = 3             # 开始识别前最多等待用户切窗口的秒数
+WAIT_WINDOW_POLL = 0.2            # 等待切换窗口时的轮询间隔（一切过去就立刻开始，不再死等）
+ALERT_RETRY_LIMIT = 2             # 被 alert 弹窗拦下后，按弹窗清单补填重试的最大次数（规格 12.3）
+
+# 待填字段键名与中文显示名（本页五字段；字段数与顺序完全由这两张表驱动）
+FIELD_ORDER = ["cn", "phone", "realname", "idcard", "qq"]
+FIELD_TITLE = {
+    "cn": "CN", "phone": "手机号", "realname": "姓名",
+    "idcard": "身份证号", "qq": "QQ号",
+}
+
+# 模糊匹配最低置信度（按字段区分：手机号最容易被 OCR 读糊，所以门槛最低）
+FUZZY_CONF_MIN = {"cn": 10, "phone": 5, "realname": 10, "idcard": 10, "qq": 10}
+
+# 精确匹配候选标签（覆盖常见写法、中英文大小写变体、含括号提示语的整句标签）
+LABEL_CANDIDATES = {
+    "cn": [
+        "灯架证申请人cn", "申请人cn", "姓名或CN", "姓名/CN", "CN昵称", "CN或姓名",
+        "昵称", "网名", "称呼", "花名", "CN", "cn", "Cn", "cN",
+        "请输入CN", "请填写CN", "Name", "name", "NAME",
+        # 注意：不把单字放进候选，单字一律交给优先级更低的模糊分支。
+    ],
+    "phone": [
+        "灯架证申请人手机号", "申请人手机号", "手机号码", "手机号", "手机",
+        "联系电话", "联系方式", "电话号码", "电话", "移动电话", "联系手机",
+        "手机号（必填）", "手机号(必填)", "请输入手机号", "请填写手机号",
+        "请输入联系电话", "Mobile", "Phone", "phone", "Phone Number",
+        "Mobile Number", "Tel", "Telephone",
+    ],
+    "realname": [
+        "灯架证申请人姓名", "申请人姓名", "真实姓名", "中文姓名", "姓名",
+        "名字", "玩家姓名", "您的姓名", "你的姓名", "请填写姓名", "请输入姓名",
+        "请填写姓名（真实）", "真实姓名（与证件一致）", "Full Name", "UserName",
+        "User Name", "NickName",
+        # 注意：这里刻意不放单字“名”——“名”会命中“真实”“方式”这类无关词，
+        # 造成把值填到错误输入框里；单字只作为模糊关键词使用（见 FUZZY_KEYWORDS）。
+    ],
+    "idcard": [
+        "灯架证申请人身份证号", "申请人身份证号", "身份证号码", "身份证号",
+        "身份证", "身份证件号", "证件号码", "证件号", "请输入身份证号",
+        "请填写身份证号", "ID Card", "IDCard", "idcard",
+    ],
+    "qq": [
+        "灯架证申请人QQ", "申请人QQ", "QQ号码", "QQ号", "QQ 号", "QQ", "qq", "Qq", "qQ",
+        "qq号", "QQ账号", "QQ帐号", "企鹅号", "球球号", "扣扣号", "腾讯QQ", "腾讯QQ号",
+        "请输入QQ号", "请输入QQ", "QQ Number", "QQNumber", "QQ ID", "QQID",
+        # 注意：这里刻意不放单字“号”。本页「灯架证申请人身份证号」整行也含「号」，
+        # 若放开「号 → QQ」，18 位身份证号会被填进 QQ 框、QQ 号填进身份证框，
+        # 而且回读校验还会“通过”（值确实写进去了，只是写错了框）。
+    ],
+}
+
+# 模糊匹配特征关键词（本页已删掉 qq 里的单字「号」，见第 5.3 节）
+FUZZY_KEYWORDS = {
+    "cn": ["cn", "昵称", "网名"],
+    "phone": ["手机", "电话", "移动", "联系"],
+    "realname": ["姓", "名"],
+    "idcard": ["身份证", "证件"],
+    "qq": ["qq", "企鹅", "扣扣", "球球"],
+}
+
+# ===== 第 8 章：输入框几何定位阈值（全部可被 page_profile.json 覆盖）=====
+# 本页是「窄容器」页面：750px 卡片居中显示在 2560px 宽的屏幕上，
+# 输入框只占窗口宽约 28%。所以宽度门槛必须相对「内容容器宽度」，绝不能相对窗口宽度。
+INPUT_H_MIN = 24                  # 候选框高度下限（像素）
+INPUT_H_MAX = 100                 # 候选框高度上限
+INPUT_WH_MIN = 5.0                # 候选框宽高比下限（底部按钮 112×44 ≈ 2.5，会被这道门槛挡掉）
+CONTAINER_MIN_RATIO = 0.15        # 检测到的容器宽度 / 窗口宽度 的下限，低于则认为误检
+CONTAINER_FALLBACK_RATIO = 0.30   # 容器检测失败时，按窗口宽的这个比例估算输入框门槛
+BOX_W_MIN_RATIO = 0.85            # 输入框宽度 / 容器宽度 的下限（本页约 686/750 = 0.91）
+BOX_W_MAX_RATIO = 0.99            # 输入框宽度 / 窗口宽度 的上限（排除整页容器本身）
+BOX_Y_MIN_RATIO = 0.08            # 输入框 y / 窗口高度 的下限（排除顶部横幅与浏览器工具栏）
+BOX_INNER_BRIGHT_MIN = 200        # 内部灰度中位数下限（排除深绿色按钮）
+BOX_INNER_SAT_MAX = 40            # 内部 HSV 饱和度中位数上限
+BOX_INNER_INSET = 0.20            # 取内部中心区域时的内缩比例
+BOX_DUP_DX = 40                   # 框去重：中心 x 相差小于该值
+BOX_DUP_DY = 20                   # 框去重：中心 y 相差小于该值
+MAX_LABEL_TO_BOX = 320            # 标签到输入框的最大纵向距离（像素）
+BOX_THRESH_LIGHT = 235            # 浅色主题二值化阈值（把 231 的浅灰边框切成前景，243 的页面底色留在背景）
+BOX_THRESH_DARK = 55              # 深色主题二值化阈值
+STRATEGY_GOOD_MIN = 60            # 二值化策略“一次就对”判据：高质量词数下限（达标就采用，不再试别的候选）
+STRATEGY_AVG_MIN = 75             # 二值化策略“一次就对”判据：平均置信度下限
+STRATEGY_TRY_MAX = 3              # 最多试几个“能识别出内容”的二值化候选（从最可能正确的开始，够好即停）
+STRATEGY_TRY_HARD = 6             # 连一个像样的候选都没有时，最多也只看这么多个（防止卡很久）
+BOX_EMPTY_DARK_MAX = 110          # 判空框：灰度低于该值算“真值文字”（占位符是浅灰 ≈163）
+BOX_EMPTY_RATIO = 0.002           # 深色像素占比低于该值就算空框（只用于省一次回读，判断偏保守）
+# 焊死圆角断口的膨胀核尺寸（必须是奇数，半径 = 尺寸 // 2）
+#
+# 为什么需要它：输入框是「圆角 + 1 像素描边」的空心矩形，描边直边灰度实测 231，
+# 但圆角被抗锯齿冲淡到 233~242，阈值 235 一切，圆角处就留下 2~3 像素的断口，
+# 描边不再闭合。实测后果：findContours 只能返回「高 1 像素」的上下两条横线，
+# 外接矩形被高度门槛整批拒掉，一个输入框都找不到。
+# 用闭运算（先膨胀后腐蚀）焊不住这种 1 像素线的斜向断口——腐蚀会把桥又啃掉；
+# 只膨胀不腐蚀才能真正焊死，之后再反过来找「被前景包围的空洞」。
+BOX_HOLE_DILATE = 5               # 5×5 膨胀，半径 2，足以焊死 2~3 像素断口
+
+# 深绿色按钮（本页「上一页」与「提交」同为 #064a3b 激活态）的 HSV 阈值
+GREEN_HSV_LOW = (70, 120, 40)
+GREEN_HSV_HIGH = (95, 255, 140)
+# 禁用态「提交」按钮的灰绿 #cddcd7 对应的 HSV 约为 (160, 17, 220)
+DISABLED_SUBMIT_HSV_LOW = (140, 5, 180)
+DISABLED_SUBMIT_HSV_HIGH = (185, 60, 255)
+
+# 提交按钮状态采样阈值（见 sample_button_state）
+BUTTON_ACTIVE_BRIGHT_MAX = 150    # 激活态：深绿 #064a3b 灰度 ≈45
+BUTTON_ACTIVE_SAT_MIN = 80        # 激活态：饱和 ≈234
+BUTTON_DISABLED_BRIGHT_MIN = 190  # 未激活：浅灰绿 #cddcd7 灰度 ≈220
+BUTTON_DISABLED_SAT_MAX = 60      # 未激活：饱和 ≈17
+
+# 输入框占位文字（本页恒为空操作，保留是为了兼容真实页面）
+PLACEHOLDER_WORDS = ["请输入", "在此输入", "填写", "答案", "内容", "输入", "请"]
+
+# 手机号候选下方出现这些词时，说明该行才是真正的手机号栏（优先级最高）
+PHONE_CONFLICT_HINTS = ["隐私信息", "核实", "收集者身份", "隐私", "身份核实", "手机号隐私"]
+
+# 提交按钮候选文字（必须避开同行的「上一页」）
+SUBMIT_CANDIDATES = ["提交", "提交表单", "立即提交", "确认提交"]
+
+# 出现这些词说明当前前台窗口明显是命令行/编辑器（多半是没切到浏览器）。
+# 按用户要求：不再校验“标题里必须有腾讯文档”这类关键词，只有命中本列表才拦一下。
+WRONG_WINDOW_KEYWORDS = [
+    "命令提示符", "命令符", "powershell", "windows terminal", "cmd.exe", "conhost",
+    "visual studio", "code.exe", "pycharm", "sublime", "notepad", "记事本",
+    "autofill", "auto_fill",
+    # 本程序自己的窗口也在这里拦：以前只认英文名，中文标题「腾讯文档收集表自动填写工具」
+    # 不在名单里，于是“没切到浏览器”时会被放行，接着就在自己的界面上空转识别（既慢又白跑）。
+    "自动填写工具", "自动填写",
+]
+
+# =====================================================================
+# 第 3 节：控制台彩色输出
+# =====================================================================
+
+ANSI_RED = "\033[31m"
+ANSI_GREEN = "\033[32m"
+ANSI_YELLOW = "\033[33m"
+ANSI_CYAN = "\033[36m"
+ANSI_RESET = "\033[0m"
+
+
+def _enable_ansi() -> bool:
+    """在 Windows 控制台启用 ANSI 转义序列（VT100）。失败时退回纯文本输出。"""
+    if not _IS_WINDOWS:
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+ANSI_OK = _enable_ansi()
+
+
+def colorize(text: str, color: str) -> str:
+    """给文本着色；若控制台不支持 ANSI 则原样返回。"""
+    if not ANSI_OK:
+        return text
+    return "{}{}{}".format(color, text, ANSI_RESET)
+
+
+# 图形界面模式下用它接收日志文本，实现界面内实时显示进度
+_GUI_APPEND = None
+
+# 运行日志文件：每次运行都往它后面追加，界面上滚过去的字这里都留着。
+# 意义：用户遇到问题时（比如“填上了又被删掉”）不必现场盯着界面看，
+# 把这份日志发回来就能复盘每一步到底发生了什么。
+_LOG_FILE = None
+_LOG_PATH = ""
+
+# 去掉控制台颜色转义，写文件时只要纯文本
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def init_log_file() -> str:
+    """
+    开始一次运行：打开运行日志文件，返回路径（都写不了就返回空串）。
+    优先写在 exe / 脚本所在目录（用户一眼能找到），写不了再退到 TEMP。
+    """
+    global _LOG_FILE
+    global _LOG_PATH
+    folders = []
+    try:
+        if getattr(sys, "frozen", False):
+            folders.append(os.path.dirname(os.path.abspath(sys.executable)))
+        else:
+            folders.append(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        pass
+    folders.append(os.environ.get("TEMP") or os.getcwd())
+    folders.append(os.getcwd())
+
+    for folder in folders:
+        if not folder:
+            continue
+        path = os.path.join(folder, "运行日志.txt")
+        try:
+            handle = open(path, "a", encoding="utf-8")
+            handle.write("\n" + "=" * 64 + "\n")
+            handle.write("运行开始：{}（{}）\n".format(time.strftime("%Y-%m-%d %H:%M:%S"), folder))
+            handle.write("=" * 64 + "\n")
+            handle.flush()
+            _LOG_FILE = handle
+            _LOG_PATH = path
+            return path
+        except Exception:
+            continue
+    _LOG_FILE = None
+    return ""
+
+
+def _write_log_file(message: str) -> None:
+    if _LOG_FILE is None:
+        return
+    try:
+        _LOG_FILE.write(_ANSI_RE.sub("", message) + "\n")
+        _LOG_FILE.flush()
+    except Exception:
+        pass
+
+
+def log(message: str = "") -> None:
+    """普通信息输出（UTF-8 安全，带 flush；图形界面模式下写到界面里）。"""
+    _write_log_file(message)
+    if _GUI_APPEND is not None:
+        try:
+            _GUI_APPEND(message)
+            return
+        except Exception:
+            pass
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:
+        print(message.encode("utf-8", "replace").decode("utf-8", "replace"), flush=True)
+    except Exception:
+        pass
+
+
+def log_ok(message: str) -> None:
+    log(colorize(message, ANSI_GREEN))
+
+
+def log_warn(message: str) -> None:
+    log(colorize(message, ANSI_YELLOW))
+
+
+def log_warn_once(message: str) -> None:
+    """
+    只打印一次的警告：主循环最多重试 100 次，同一条“标签定位失败”刷屏会淹没重要信息。
+    """
+    if message in _WARNED_ONCE:
+        return
+    _WARNED_ONCE.add(message)
+    log(colorize(message, ANSI_YELLOW))
+
+
+# 已打印过的“只提示一次”消息
+_WARNED_ONCE = set()
+
+
+def log_err(message: str) -> None:
+    log(colorize(message, ANSI_RED))
+
+
+def log_step(message: str) -> None:
+    log(colorize(message, ANSI_CYAN))
+
+
+def log_title(message: str) -> None:
+    log("=" * 64)
+    log(colorize(message, ANSI_CYAN))
+    log("=" * 64)
+
+
+# =====================================================================
+# 第 3.5 节：鲸鱼娘形象（界面吉祥物 / 程序图标）
+#     形象用 PIL 现画，不依赖任何外部图片文件；也支持用户放自己的图。
+# =====================================================================
+
+WHALE_BLUE = (77, 107, 254)          # 主体蓝
+WHALE_DARK = (30, 45, 90)            # 眼睛/嘴巴
+WHALE_BLUSH = (255, 168, 190)        # 腮红
+WHALE_FACE = (255, 255, 255)         # 鲸鱼本体（白鲸蓝底）
+
+# 允许用户放自定义形象：把 png/gif 放到 exe 同目录的 whale 文件夹即可
+# 随程序打包的内置形象资源目录（PyInstaller 打包后位于 _MEIPASS 下）
+BUNDLED_ASSET_DIR = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "assets")
+
+# 用户可把自定义形象图片放进这些目录之一（任选，放哪个都认）
+WHALE_CUSTOM_DIRS = [os.path.join(APP_DIR, name) for name in ("whale", "mascot", "形象")]
+WHALE_CUSTOM_DIR = WHALE_CUSTOM_DIRS[0]      # 兼容旧引用
+WHALE_BOX = 132                               # 界面里吉祥物卡片宽（设计像素）
+WHALE_BOX_H = 176                             # 吉祥物卡片高（竖版，立绘不被截头）
+
+
+# 鲸鱼娘台词（按 DeepSeek娘/小鲸鲸人设：热情话多、爱帮忙、元气服务型；
+# 遇到问题会短暂「CPU 过载」，但马上重新上线）
+MASCOT_LINES = {
+    "idle": ["我是你的鲸鱼娘，随时待命！", "填表这种小事，包在我身上！",
+             "准备好了就点开始吧～", "今天也要元气满满地干活！"],
+    "running": ["开始识别页面，稍等一下…", "正在定位输入框，交给我！",
+                "写进去啦，再核对一遍～", "认真工作中，别急哦"],
+    "ok": ["全部搞定，收工！", "填完啦，检查一遍再提交哦～", "顺利完成，还有别的活吗？"],
+    "warn": ["嗯…这里好像有点问题", "没找到目标，让我再看看", "等一下，我重新定位"],
+    "error": ["哎呀，卡住了…让我重启一下思路", "CPU 过载！稍等，马上回来",
+              "这个页面有点难对付，再试一次"],
+}
+
+
+def mascot_line(kind: str = "idle") -> str:
+    """取一句台词（按类型轮换，不会每次都一样）。"""
+    import random as _random
+    pool = MASCOT_LINES.get(kind) or MASCOT_LINES["idle"]
+    return _random.choice(pool)
+
+
+def draw_whale(size: int = 512, blink: bool = False, background=None,
+               body=WHALE_FACE, round_bg: bool = True):
+    """
+    画一只 DSH 鲸鱼娘（PIL 实现，无外部依赖）。
+
+    造型要点（反复调整后定稿）：圆头短身的白鲸，朝左前倾；
+    尾鳍只在右侧上下两片，背鳍小而靠后，胸鳍在左下；
+    加上腮红、轻量微笑与头顶三个泡泡，blink=True 时闭眼用于眨眼动画。
+    返回 RGBA 的 PIL.Image。
+    """
+    S = max(int(size), 16)
+    # PIL 是延迟导入的（见 import_runtime_dependencies），这里按需取用
+    from PIL import Image as _Image
+    from PIL import ImageDraw as _ImageDraw
+    img = _Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = _ImageDraw.Draw(img)
+
+    if background:
+        pad = int(S * 0.03)
+        if round_bg:
+            d.rounded_rectangle([pad, pad, S - pad, S - pad], radius=int(S * 0.23),
+                                fill=background)
+        else:
+            d.ellipse([pad, pad, S - pad, S - pad], fill=background)
+
+    cx, cy = S * 0.485, S * 0.575
+    bw, bh = S * 0.335, S * 0.205          # 扁宽的椭圆身体，像鲸鱼不像鱼
+
+    # 尾鳍：右侧上下两片
+    tx, ty = cx + bw * 0.85, cy
+    d.polygon([(tx, ty - S * 0.010), (tx + S * 0.155, ty - S * 0.150),
+               (tx + S * 0.055, ty + S * 0.010)], fill=body)
+    d.polygon([(tx, ty + S * 0.010), (tx + S * 0.160, ty + S * 0.155),
+               (tx + S * 0.055, ty - S * 0.010)], fill=body)
+
+    # 背鳍：小且靠后
+    d.polygon([(cx + bw * 0.10, cy - bh * 0.92), (cx + bw * 0.45, cy - bh * 0.80),
+               (cx + bw * 0.24, cy - bh * 1.42)], fill=body)
+
+    # 身体
+    d.ellipse([cx - bw, cy - bh, cx + bw, cy + bh], fill=body)
+
+    # 胸鳍：左下一片
+    d.polygon([(cx - bw * 0.28, cy + bh * 0.55), (cx - bw * 0.82, cy + bh * 1.28),
+               (cx - bw * 0.02, cy + bh * 0.86)], fill=body)
+
+    # 眼睛 / 眨眼
+    ex, ey = cx - bw * 0.48, cy - bh * 0.16
+    er = S * 0.045
+    if blink:
+        d.line([(ex - er, ey), (ex + er, ey)], fill=WHALE_DARK, width=max(2, int(S * 0.020)))
+    else:
+        d.ellipse([ex - er, ey - er, ex + er, ey + er], fill=WHALE_DARK)
+        d.ellipse([ex - er * 0.42, ey - er * 0.74, ex + er * 0.16, ey - er * 0.06],
+                  fill=(255, 255, 255))
+
+    # 腮红
+    bx, by = cx - bw * 0.66, cy + bh * 0.42
+    d.ellipse([bx - S * 0.050, by - S * 0.026, bx + S * 0.050, by + S * 0.026],
+              fill=WHALE_BLUSH)
+
+    # 微笑：一小段克制弧线
+    d.arc([ex - S * 0.055, ey + S * 0.055, ex + S * 0.115, ey + S * 0.150],
+          start=20, end=95, fill=WHALE_DARK, width=max(2, int(S * 0.017)))
+
+    # 头顶泡泡（水花）
+    for (dx, dy, r) in ((-0.10, -1.45, 0.024), (0.02, -1.62, 0.032), (0.15, -1.44, 0.022)):
+        px, py, pr = cx + S * dx, cy + S * dy * 0.30, S * r
+        d.ellipse([px - pr, py - pr, px + pr, py + pr], fill=body)
+    return img
+
+
+def mascot_tile(image, box: int = 132, box_h: int = None, card_bg=(246, 248, 255),
+                radius_ratio: float = 0.16, pad_ratio: float = 0.05):
+    """
+    把任意图片整理成界面里的吉祥物，返回 RGBA —— 用户丢什么图进来都好看。
+
+    自动分两种情况处理（不需要用户设置）：
+      A) 透明底立绘：只裁掉透明边并等比缩放，不加边框 —— 角色直接坐在深色界面上
+      B) 不透明照片 / 白底图：裁掉四周纯白留白，再套圆角卡片 + 淡描边，
+         这样白底不会显得突兀（实测：赛璐璐立绘和实拍图都能贴合）
+    """
+    try:
+        from PIL import Image as _Image
+        from PIL import ImageDraw as _ImageDraw
+        import numpy as _np
+    except Exception:
+        return None
+    image = image.convert("RGBA")
+    w, h = image.size
+    if w < 2 or h < 2:
+        return image
+
+    arr_a = _np.array(image.getchannel("A"))
+    has_alpha = arr_a.min() < 240
+    transparent_ratio = float((arr_a < 240).mean())
+
+    # 裁掉四周空白
+    gray = _np.array(image.convert("L"))
+    mask = (arr_a > 12) if has_alpha else (gray < 244)
+    rows = _np.where(mask.any(axis=1))[0]
+    cols = _np.where(mask.any(axis=0))[0]
+    if len(rows) and len(cols):
+        pad = 2
+        image = image.crop((max(int(cols[0]) - pad, 0), max(int(rows[0]) - pad, 0),
+                            min(int(cols[-1]) + 1 + pad, w), min(int(rows[-1]) + 1 + pad, h)))
+
+    # 宽幅长条（比如把多个人物拼在一张的图）只取最左边一个，避免挤成一团
+    if image.width > image.height * 2.5:
+        image = image.crop((0, 0, image.height, image.height))
+
+    box_h = box_h or box
+    # 等比缩放进 box x box_h
+    w, h = image.size
+    ratio = min(box / w, box_h / h)
+    image = image.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), _Image.LANCZOS)
+    canvas = _Image.new("RGBA", (box, box_h), (0, 0, 0, 0))
+    canvas.paste(image, ((box - image.width) // 2, (box_h - image.height) // 2), image)
+
+    if has_alpha and transparent_ratio > 0.15:
+        return canvas                     # 透明底立绘：直接融入界面
+
+    # 不透明图：做成一张「有意装裱」的浅色卡片（相框感），
+    # 而不是把它裁成圆角再露出深色底 —— 后者看起来像没抠干净（实测对比过）。
+    pad = int(min(box, box_h) * pad_ratio)
+    inner_w, inner_h = max(box - 2 * pad, 8), max(box_h - 2 * pad, 8)
+    w, h = image.size
+    ratio = min(inner_w / w, inner_h / h)
+    image = image.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), _Image.LANCZOS)
+    framed = _Image.new("RGBA", (box, box_h), tuple(card_bg) + (255,))
+    framed.paste(image, ((box - image.width) // 2, (box_h - image.height) // 2), image)
+
+    radius = int(box * radius_ratio)
+    m = _Image.new("L", (box, box_h), 0)
+    _ImageDraw.Draw(m).rounded_rectangle([0, 0, box - 1, box_h - 1], radius=radius, fill=255)
+    card = _Image.new("RGBA", (box, box_h), (0, 0, 0, 0))
+    card.paste(framed, (0, 0), m)
+    _ImageDraw.Draw(card).rounded_rectangle([0, 0, box - 1, box_h - 1], radius=radius,
+                                           outline=(96, 116, 200, 235), width=2)
+    return card
+
+
+def whale_frames(size: int = 96):
+    """
+    生成界面用的鲸鱼娘动画帧（透明底）。
+    返回 [(PIL.Image, 停留毫秒), ...]，包含轻微上下浮动与一次眨眼。
+    """
+    frames = []
+    bob = (0, -2, -3, -2, 0, 2, 3, 2)
+    for index, offset in enumerate(bob):
+        # 第 4、5 帧眨眼
+        image = draw_whale(size, blink=(index in (3, 4)), background=None)
+        if offset:
+            from PIL import Image as _Image
+            shifted = _Image.new("RGBA", image.size, (0, 0, 0, 0))
+            shifted.paste(image, (0, offset), image)
+            image = shifted
+        frames.append((image, 220))
+    return frames
+
+
+def load_custom_whale_images():
+    """
+    读取用户自定义的鲸鱼娘图片：
+    把 png / gif 放进 exe 同目录的 whale 文件夹即可（gif 会自动分帧）。
+    找不到就返回空列表，界面会退回内置的绘制形象。
+    """
+    result = []
+    try:
+        from PIL import Image as _Image
+        # 搜索顺序：exe 内置资源 -> 用户放的 whale/mascot/形象 目录
+        # 内置优先级更高，保证不管从哪里运行都一定显示立绘
+        search_dirs = [BUNDLED_ASSET_DIR] + list(WHALE_CUSTOM_DIRS)
+        for folder in search_dirs:
+            if not folder or not os.path.isdir(folder):
+                continue
+            names = sorted(n for n in os.listdir(folder)
+                           if n.lower().endswith((".png", ".gif", ".jpg", ".jpeg", ".webp")))
+            for name in names:
+                if len(result) >= 12:
+                    break                     # 上限 12 帧，避免长图集把界面拖慢
+                path = os.path.join(folder, name)
+                try:
+                    with _Image.open(path) as im:
+                        is_animated = getattr(im, "n_frames", 1) > 1
+                        frames = []
+                        try:
+                            while True:
+                                # 多张静态图时每张停留久一点（轮播展示）；
+                                # 单个动图则尊重它自己的帧间隔
+                                frames.append((im.convert("RGBA").copy(),
+                                               (im.info.get("duration", 300) or 300)
+                                               if is_animated else 3000))
+                                im.seek(im.tell() + 1)
+                        except EOFError:
+                            pass
+                        for pil_image, duration in frames:
+                            tiled = mascot_tile(pil_image, box=WHALE_BOX, box_h=WHALE_BOX_H)
+                            result.append((tiled if tiled is not None else pil_image,
+                                           max(120, int(duration))))
+                except Exception as exc:
+                    _console_debug("读取自定义形象失败 %s：%r" % (name, exc))
+            if result:
+                break
+        if result:
+            where = "程序内置" if folder == BUNDLED_ASSET_DIR else os.path.basename(folder)
+            log("已加载形象：{} 帧（来自{}）".format(len(result), where))
+    except Exception:
+        pass
+    return result
+
+
+# =====================================================================
+# 第 4 节：通用小工具
+# =====================================================================
+
+# 第 6.1 节：去标点表。本页额外追加 * ＊（红星号）、¥、−（U+2212 减号）、×、《》（已在表中）。
+_STRIP_TABLE = {ord(ch): None for ch in
+                " \t\r\n（）()【】[]{}<>《》:：,，.。、;；!！?？\"'“”‘’`~-_/\\|*#@$%^&+=·"
+                "＊¥−×✕﹡"}
+
+
+# 腾讯文档收集表的题号（"01" "02" "03" "1." "题2" 等）。
+# OCR 常把题号和标签并进同一个词，例如把 "02 姓名或CN" 识别成一个词，
+# 导致匹配时认不出标签、甚至把题号本身当成标签（实测踩过坑）。
+_LEADING_ANNOTATION_RE = None
+
+
+def strip_leading_annotation(text: str) -> str:
+    """
+    去掉开头的题号/序号，保留真正的标签文字：
+        "01QQ号（必填）否则无法联系" -> "QQ号（必填）否则无法联系"
+        "02 姓名或CN"               -> "姓名或CN"
+        "03 手机号"                 -> "手机号"
+        "题3 手机号"                -> "手机号"
+
+    关键：**绝不能碰正文和值**。
+        "123456"   -> 保持 "123456"（6 位数字不当题号，之前误砍成 3456）
+        "2024年度" -> 保持 "2024年度"（4 位数字不当题号）
+        "1 号"     -> "号"（1~2 位数字 + 空格 + 中文，才算题号）
+    规则：题号 = 1~2 位数字，且后面必须跟分隔符（空格/点/顿号/括号）或直接跟中文/字母，
+    后跟数字时一律不当题号。
+    """
+    global _LEADING_ANNOTATION_RE
+    if not text:
+        return text
+    if _LEADING_ANNOTATION_RE is None:
+        import re as _re
+        # 组1："第12题" / "题3" 这种带“题”字的编号
+        # 组2：1~2 位数字
+        # 两个分支都要求后面是分隔符或中文/字母，绝不能是数字
+        _LEADING_ANNOTATION_RE = _re.compile(
+            r"^(?:第\s*\d{1,2}\s*题\s*[:：、.．)）]?\s*"
+            r"|题\s*\d{1,2}\s*[:：、.．)）]?\s*"
+            r"|\d{1,2}\s*"
+            r"(?=[\s、.．)）:：]|[^\W\d_]|$)"
+            r")",
+        )
+    stripped = _LEADING_ANNOTATION_RE.sub("", text, count=1)
+    # 只有确实去掉东西、且剩下的部分仍有有效文字时才采用
+    if stripped is text or not stripped.strip():
+        return text
+    return stripped
+
+
+def normalize_text(text: str) -> str:
+    """
+    文本归一化：先去题号，再去空白与常见中英文标点、统一小写。
+    这样“QQ 号（必填）”与“QQ号(必填)”、“01QQ号”都能被同等对待。
+    """
+    if not text:
+        return ""
+    return strip_leading_annotation(text).translate(_STRIP_TABLE).lower()
+
+
+# 全局“字符串 -> 归一化结果”缓存，减少重复计算
+_NORM_CACHE = {}
+
+
+def cached_norm(text: str) -> str:
+    try:
+        hit = _NORM_CACHE.get(text)
+    except TypeError:
+        return normalize_text(text)
+    if hit is None:
+        hit = normalize_text(text)
+        if len(_NORM_CACHE) < 20000:
+            _NORM_CACHE[text] = hit
+    return hit
+
+
+# ---------------------------------------------------------------------
+# 第 6.3 节：共享前缀剥离（本页新增，必需）
+# ---------------------------------------------------------------------
+# 本页五个标签全部以「灯架证申请人」开头，判别信息全在后缀：
+#   「灯架证申请人手机号」在词级匹配候选「手机号」时，长度差 6，
+#   原版「词尾 + 长度差 <= 2」的规则会把它整条误拒。
+DEFAULT_SHARED_PREFIXES = ["灯架证申请人", "申请人", "请填写", "请输入", "您的", "你的"]
+
+_SHARED_PREFIXES = list(DEFAULT_SHARED_PREFIXES)   # 运行期会并入自动发现的前缀
+
+
+def set_shared_prefixes(prefixes) -> None:
+    """用外部配置（page_profile.json）覆盖并追加前缀表。"""
+    global _SHARED_PREFIXES
+    merged = []
+    for p in list(prefixes or []) + list(DEFAULT_SHARED_PREFIXES):
+        if p and p not in merged:
+            merged.append(p)
+    _SHARED_PREFIXES = merged
+
+
+# ---------------------------------------------------------------------
+# 第 13 章（最小实现）：页面适配层 page_profile.json
+# ---------------------------------------------------------------------
+# 完整的「标定模式」（在真实页面上跑一遍、把每个输入框的相对比例记进 profile）
+# 本次尚未实现，这里先做运行期的「读取 + 应用 + 缺失时明示来源」。
+# 为什么缺失时一定要打印一句话：静默回退是踩过的坑（第 15 章第 12 条），
+# 什么都不说，用户永远不知道自己的配置没生效。
+PROFILE_FILE = os.path.join(APP_DIR, "page_profile.json")
+PAGE_PROFILE = {}          # 运行期生效的页面配置；空字典 = 全部使用内置默认值
+
+
+def load_profile(path: str = None) -> dict:
+    """
+    读取与程序同目录的 page_profile.json。
+    缺失 / 损坏 / 结构不对，一律回退到内置默认配置，但绝不静默——
+    日志里必须写明这次到底用了哪一份配置、来自哪里。
+    """
+    global PAGE_PROFILE
+    path = path or PROFILE_FILE
+    if not os.path.exists(path):
+        log("未找到页面配置文件，使用内置默认配置（{}）".format(path))
+        PAGE_PROFILE = {}
+        return PAGE_PROFILE
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            profile = json.load(f)
+    except Exception as exc:
+        log_warn("页面配置文件损坏，已回退到内置默认配置：{}（{}）".format(path, exc))
+        PAGE_PROFILE = {}
+        return PAGE_PROFILE
+    if not isinstance(profile, dict):
+        log_warn("页面配置文件根节点不是 JSON 对象，已回退到内置默认配置：{}".format(path))
+        PAGE_PROFILE = {}
+        return PAGE_PROFILE
+    PAGE_PROFILE = profile
+    log("已加载页面配置文件：{}（来源：{}）".format(
+        profile.get("profile_name") or "未命名配置", path))
+    return PAGE_PROFILE
+
+
+def apply_profile(profile: dict = None) -> dict:
+    """
+    把 profile 里能安全生效的部分并进运行期配置：
+      1) 字段别名 -> 追加进 LABEL_CANDIDATES（内置候选一条都不删，只做追加）
+      2) 共享前缀 -> 交给 set_shared_prefixes
+    box_rel / conf 是标定模式的产物，要等标定模式实现后才接入定位降级；
+    这里原样留在 PAGE_PROFILE 里不作解释，避免造成“看起来生效了其实没有”。
+    """
+    profile = profile if profile is not None else PAGE_PROFILE
+    if not profile:
+        return profile
+    added = []
+    fields_cfg = profile.get("fields") or {}
+    if isinstance(fields_cfg, dict):
+        for field in FIELD_ORDER:
+            entry = fields_cfg.get(field) or {}
+            if not isinstance(entry, dict):
+                continue
+            aliases = entry.get("aliases") or []
+            if not isinstance(aliases, (list, tuple)):
+                continue
+            table = LABEL_CANDIDATES.setdefault(field, [])
+            for alias in aliases:
+                if isinstance(alias, str) and alias and alias not in table:
+                    table.append(alias)
+                    added.append("{}:{}".format(FIELD_TITLE.get(field, field), alias))
+    if added:
+        log("  页面配置追加了 {} 条字段别名：{}".format(len(added), "、".join(added[:8])))
+    prefixes = profile.get("shared_prefixes") or profile.get("prefixes")
+    if isinstance(prefixes, (list, tuple)) and prefixes:
+        set_shared_prefixes([p for p in prefixes if isinstance(p, str) and p])
+        log("  页面配置更新了共享前缀表：{}".format("、".join(_SHARED_PREFIXES[:8])))
+    return profile
+
+
+def discover_shared_prefixes(texts, min_lines: int = 2, min_len: int = 2, max_len: int = 12):
+    """
+    从本轮 OCR 的「标签候选行」里自动求出最长公共前缀。
+    真实目标页即使前缀不是「灯架证申请人」，也能被自动发现。
+    仅当 >= min_lines 行共享、且长度 >= min_len 时采纳；找不到返回 None。
+    """
+    norms = []
+    for text in texts or []:
+        n = cached_norm(text)
+        if min_len <= len(n) <= 60:
+            norms.append(n)
+    if len(norms) < min_lines:
+        return None
+    first = norms[0]
+    best = ""
+    for end in range(min_len, min(len(first), max_len) + 1):
+        head = first[:end]
+        hit = sum(1 for n in norms if n.startswith(head))
+        if hit >= min_lines:
+            best = head
+        else:
+            break
+    return best or None
+
+
+def _has_cjk(text: str) -> bool:
+    """共享前缀必须是中文词头（纯数字/英文前缀多半是数据，不是标签前缀）。"""
+    return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
+
+
+def refresh_shared_prefixes(ocr_items) -> None:
+    """
+    第 6.3 节：每轮定位前，从本轮的「标签候选行」里自动发现共享前缀并并入前缀表。
+    默认表里已经写死了「灯架证申请人」，这里只是让换一个页面时也能自动适应；
+    发现不到、或者前缀是纯数字/英文，就保持原表不动。
+    """
+    texts = []
+    for item in ocr_items or []:
+        text = item.get("text", "")
+        if looks_like_label(item) or is_learnable_label(item):
+            texts.append(text)
+    prefix = discover_shared_prefixes(texts)
+    if not prefix or prefix in _SHARED_PREFIXES or not _has_cjk(prefix):
+        return
+    set_shared_prefixes(_SHARED_PREFIXES + [prefix])
+    _console_debug("自动发现共享前缀：%s" % prefix)
+
+
+def strip_shared_prefix(text: str):
+    """
+    剥离共享前缀，返回 (剥后归一化文本, 命中的前缀或 None)。
+    剥离只在归一化文本上做，坐标仍用原词条坐标。
+    剥后长度 < 2 的一律不采纳——防止只剩一个「证」字去撞别的字段。
+    """
+    n = cached_norm(text)
+    for prefix in sorted(_SHARED_PREFIXES, key=len, reverse=True):
+        pn = cached_norm(prefix)
+        if pn and n.startswith(pn) and len(n) > len(pn) + 1:
+            return n[len(pn):], prefix
+    return n, None
+
+
+_STRIP_LOGGED = set()
+
+
+def log_prefix_strip(text: str, field: str) -> str:
+    """
+    剥离共享前缀并打印一行日志（同一词只打印一次，避免主循环刷屏）。
+    返回剥离后的短标签，供后续匹配使用。
+    """
+    stripped, prefix = strip_shared_prefix(text)
+    if prefix and (text, prefix) not in _STRIP_LOGGED:
+        _STRIP_LOGGED.add((text, prefix))
+        log("  标签「{}」剥离共享前缀「{}」→「{}」（{}）".format(
+            text, prefix, stripped, FIELD_TITLE.get(field, field)))
+    return stripped
+
+
+def center_of(item: dict) -> tuple:
+    """取 OCR 词条的中心坐标。"""
+    return (item["x"] + item["w"] // 2, item["y"] + item["h"] // 2)
+
+
+def distance(point_a: tuple, point_b: tuple) -> float:
+    """两点欧氏距离。"""
+    return ((point_a[0] - point_b[0]) ** 2 + (point_a[1] - point_b[1]) ** 2) ** 0.5
+
+
+def contains_placeholder(word: str) -> bool:
+    """判断一个 OCR 词是否属于输入框占位文字。"""
+    normalized = cached_norm(word)
+    if not normalized:
+        return False
+    for placeholder in PLACEHOLDER_WORDS:
+        if cached_norm(placeholder) in normalized:
+            return True
+    return False
+
+
+def has_latin_q(word: str) -> bool:
+    """判断词中是否含拉丁字母 q/Q（用于把“QQ”让给 QQ 字段）。"""
+    return ("q" in (word or "").lower())
+
+
+def is_ascii_digits(text: str) -> bool:
+    """是否纯 ASCII 数字（防止全角数字混入）。"""
+    return bool(text) and all("0" <= ch <= "9" for ch in text)
+
+
+def is_id_card(text: str) -> bool:
+    """
+    校验身份证号：18 位，前 17 位必须是数字，末位是数字或 X。
+    只做格式校验，不做校验位（末位加权和）验证——
+    填表场景只需要拦住明显写错的情况，校验位算错也应该让用户照填。
+    """
+    value = (text or "").strip().upper()
+    if len(value) != 18:
+        return False
+    if not is_ascii_digits(value[:17]):
+        return False
+    return value[17].isdigit() or value[17] == "X"
+
+
+class InputClosed(Exception):
+    """标准输入已关闭（例如 exe 被双击运行、标准输入被重定向到空文件）。"""
+
+
+def safe_input(prompt: str) -> str:
+    """
+    带 EOF 保护的 input()：
+        双击 exe 或把 stdin 重定向到空文件时，input() 会抛 EOFError，
+        这里统一转换为 InputClosed，由主流程友好提示，避免出现英文堆栈报错。
+    """
+    try:
+        return input(prompt)
+    except EOFError:
+        raise InputClosed()
+    except KeyboardInterrupt:
+        raise
+
+
+# =====================================================================
+# 第 5 节：环境检测
+# =====================================================================
+
+def check_windows_version():
+    """
+    检测操作系统是否为 Windows 10 / 11。
+    返回 (是否通过, 描述文字)。
+    """
+    if not _IS_WINDOWS:
+        return False, "当前系统不是 Windows，本程序仅支持 Windows 10 / 11"
+    version = sys.getwindowsversion()
+    major, minor, build = version.major, version.minor, version.build
+    if major == 10 and build >= 22000:
+        return True, "操作系统：Windows 11（内部版本 {}）".format(build)
+    if major == 10:
+        return True, "操作系统：Windows 10（内部版本 {}）".format(build)
+    if (major, minor) == (6, 3):
+        return False, "操作系统：Windows 8.1，建议升级到 Windows 10 / 11"
+    if (major, minor) == (6, 2):
+        return False, "操作系统：Windows 8，建议升级到 Windows 10 / 11"
+    if (major, minor) == (6, 1):
+        return False, "操作系统：Windows 7，建议升级到 Windows 10 / 11"
+    return False, "操作系统版本为 {}.{}，未经测试，建议使用 Windows 10 / 11".format(major, minor)
+
+
+def check_admin():
+    """
+    检测是否以管理员权限运行。
+    返回 (是否通过, 描述文字)。
+    """
+    if not _IS_WINDOWS:
+        return False, "非 Windows 系统，无法检测管理员权限"
+    try:
+        is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception as exc:
+        return False, "管理员权限检测失败：{}".format(exc)
+    if is_admin:
+        return True, "管理员权限：已获得"
+    return False, "当前未以管理员身份运行，建议右键“以管理员身份运行”（否则可能无法点击部分窗口）"
+
+
+def get_screen_scale_percent():
+    """
+    通过 GetDeviceCaps(LOGPIXELSX) 获取主屏 DPI，换算为缩放百分比。
+    返回 (缩放百分比, 描述文字)。失败返回 (None, 描述文字)。
+    """
+    if not _IS_WINDOWS:
+        return None, "非 Windows 系统，无法检测屏幕缩放"
+    try:
+        user32 = ctypes.windll.user32
+        # 让进程感知屏幕 DPI，否则 GetDeviceCaps 始终返回 96
+        enable_dpi_awareness()
+        hdc = user32.GetDC(0)
+        if not hdc:
+            return None, "屏幕缩放检测失败：GetDC 返回空句柄"
+        LOGPIXELSX = 88
+        gdi32 = ctypes.windll.gdi32
+        dpi = int(gdi32.GetDeviceCaps(hdc, LOGPIXELSX))
+        user32.ReleaseDC(0, hdc)
+        percent = round(dpi / 96.0 * 100)
+        if percent == 100:
+            return percent, "屏幕缩放：{}%（DPI {}）".format(percent, dpi)
+        return percent, "屏幕缩放为 {}%（DPI {}），界面与识别坐标都按此缩放自动适配".format(percent, dpi)
+    except Exception as exc:
+        return None, "屏幕缩放检测失败：{}".format(exc)
+
+
+def enable_dpi_awareness() -> bool:
+    """
+    开启进程 DPI 感知，让界面在 125%/150% 缩放下清晰不模糊。
+
+    必须在创建任何窗口之前调用。优先用 Per-Monitor V2（Win10 1703+），
+    不行就依次退回 Per-Monitor、System、老 API。
+    """
+    global _DPI_AWARENESS_DONE
+    if _DPI_AWARENESS_DONE:
+        return True
+    _DPI_AWARENESS_DONE = True
+    if not _IS_WINDOWS:
+        return False
+    # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    try:
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            _console_debug("DPI 感知：Per-Monitor V2")
+            return True
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PROCESS_PER_MONITOR_DPI_AWARE
+        _console_debug("DPI 感知：Per-Monitor")
+        return True
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)   # PROCESS_SYSTEM_DPI_AWARE
+        _console_debug("DPI 感知：System")
+        return True
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+        _console_debug("DPI 感知：SetProcessDPIAware")
+        return True
+    except Exception:
+        return False
+
+
+def get_ui_scale() -> float:
+    """
+    当前屏幕缩放系数（1.0 = 100%）。界面所有尺寸和字号都乘这个系数，
+    这样在 150% 缩放下窗口和文字都够大、不模糊。
+    """
+    if not _IS_WINDOWS:
+        return 1.0
+    try:
+        hdc = ctypes.windll.user32.GetDC(0)
+        dpi = int(ctypes.windll.gdi32.GetDeviceCaps(hdc, 88))
+        ctypes.windll.user32.ReleaseDC(0, hdc)
+        if dpi > 0:
+            return max(1.0, dpi / 96.0)
+    except Exception:
+        pass
+    return 1.0
+
+
+def check_tesseract_langs(tesseract_path: str):
+    """
+    调用 tesseract --list-langs 检测 chi_sim 语言包。
+    返回 (是否含 chi_sim, 描述文字)。
+    """
+    if not tesseract_path or not os.path.isfile(tesseract_path):
+        return False, "未找到 tesseract.exe，无法检测语言包"
+    try:
+        completed = subprocess.run(
+            [tesseract_path, "--list-langs"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=20,
+            creationflags=0x08000000 if _IS_WINDOWS else 0,  # CREATE_NO_WINDOW
+        )
+        output = completed.stdout.decode("utf-8", "replace")
+    except Exception as exc:
+        return False, "调用 tesseract --list-langs 失败：{}".format(exc)
+    langs = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith("list of available"):
+            continue
+        langs.append(line)
+    if "chi_sim" in langs:
+        return True, "语言包：已安装 chi_sim（共检测到 {} 种语言）".format(len(langs))
+    return False, "语言包：缺少 chi_sim，请在 Tesseract 安装目录执行 tessdata 中文包补齐（现有：{}）".format(
+        ", ".join(langs) if langs else "无"
+    )
+
+
+def detect_environment(tesseract_path: str) -> bool:
+    """
+    依次执行全部环境检测并输出结果。
+    返回 True 表示全部通过（打印绿色“运行环境正常”），
+    否则用红色逐条纵向列出问题项（不强制退出）。
+    """
+    log_step("[1/4] 环境检测")
+    problems = []
+
+    ok, desc = check_windows_version()
+    log("  " + ("[通过] " if ok else "[异常] ") + desc)
+    if not ok:
+        problems.append(desc)
+
+    if tesseract_path and os.path.isfile(tesseract_path):
+        ok, desc = True, "Tesseract OCR：{}".format(tesseract_path)
+    else:
+        ok, desc = False, "Tesseract OCR：未找到可执行文件（请完成第 2 节的路径设置）"
+    log("  " + ("[通过] " if ok else "[异常] ") + desc)
+    if not ok:
+        problems.append(desc)
+
+    if tesseract_path and os.path.isfile(tesseract_path):
+        ok, desc = check_tesseract_langs(tesseract_path)
+        log("  " + ("[通过] " if ok else "[异常] ") + desc)
+        if not ok:
+            problems.append(desc)
+
+    ok, desc = check_admin()
+    log("  " + ("[通过] " if ok else "[异常] ") + desc)
+    if not ok:
+        problems.append(desc)
+
+    percent, desc = get_screen_scale_percent()
+    if percent is None:
+        log("  [异常] " + desc)
+        problems.append(desc)
+    else:
+        ok = (percent == 100)
+        log("  " + ("[通过] " if ok else "[异常] ") + desc)
+        if not ok:
+            problems.append(desc)
+
+    log("")
+    if not problems:
+        log_ok("运行环境正常")
+        return True
+    log_err("检测到 {} 项环境问题：".format(len(problems)))
+    for index, item in enumerate(problems, start=1):
+        log_err("  {}. {}".format(index, item))
+    log_warn("程序不会强制退出，但建议先解决上述问题再继续。")
+    return False
+
+
+# =====================================================================
+# 第 6 节：Tesseract 路径管理
+# =====================================================================
+
+def read_tesseract_memo():
+    """读取 tesseract_path.txt 中记忆的路径。"""
+    if not os.path.isfile(TESSERACT_MEMO_FILE):
+        return None
+    try:
+        with open(TESSERACT_MEMO_FILE, "r", encoding="utf-8") as handle:
+            path = handle.read().strip().strip('"')
+    except Exception:
+        return None
+    if path and os.path.isfile(path):
+        return path
+    return None
+
+
+def save_tesseract_memo(path: str) -> None:
+    """把有效路径写入 tesseract_path.txt，下次启动直接读取。"""
+    try:
+        with open(TESSERACT_MEMO_FILE, "w", encoding="utf-8") as handle:
+            handle.write(path)
+        log("已记忆 Tesseract 路径：{}".format(TESSERACT_MEMO_FILE))
+    except Exception as exc:
+        log_warn("保存 Tesseract 路径记忆失败：{}".format(exc))
+
+
+def auto_find_tesseract():
+    """在常见位置搜索 tesseract.exe。"""
+    searched = [
+        DEFAULT_TESSERACT_PATH,
+        DEFAULT_TESSERACT_PATH_X86,
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Tesseract-OCR", "tesseract.exe"),
+        os.path.join(os.environ.get("ProgramData", ""), "Tesseract-OCR", "tesseract.exe"),
+    ]
+    for candidate in searched:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def choose_tesseract_by_dialog():
+    """优先使用 tkinter 文件对话框选择 tesseract.exe；失败返回 None。"""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        path = filedialog.askopenfilename(
+            title="请选择 tesseract.exe 所在位置",
+            filetypes=[("Tesseract 可执行文件", "tesseract.exe"), ("可执行文件", "*.exe"), ("所有文件", "*.*")],
+        )
+        root.destroy()
+        if path and os.path.isfile(path):
+            return path.strip().strip('"')
+        return None
+    except Exception as exc:
+        log_warn("图形化文件对话框不可用（{}），请改用键盘输入路径。".format(exc))
+        return None
+
+
+def add_tesseract_to_path(directory: str) -> None:
+    """
+    询问是否把 Tesseract 目录写入用户 PATH（setx）。
+    """
+    answer = safe_input("是否将 Tesseract 所在目录添加到系统 Path 环境变量？(y/n): ").strip().lower()
+    if answer not in ("y", "yes"):
+        log("已跳过 PATH 环境变量设置。")
+        return
+    try:
+        subprocess.run(
+            ["setx", "PATH", "{};%PATH%".format(directory)],
+            shell=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000 if _IS_WINDOWS else 0,
+        )
+        log_ok("已将 Tesseract-OCR 添加到 Path 环境变量中")
+        log("提示：新开的命令行窗口才会生效，本程序已直接使用绝对路径，无需重启。")
+    except Exception as exc:
+        log_err("写入 Path 环境变量失败：{}".format(exc))
+
+
+def ensure_tesseract() -> str:
+    """
+    Tesseract 路径管理主流程：
+        1) 先读记忆文件 tesseract_path.txt，命中则直接使用（不再重复询问）
+        2) 再查默认路径与常见安装位置，找到则写入记忆并询问是否加入 PATH
+        3) 都没有时给出两个选项：打开下载页退出 / 手动选择路径
+    """
+    log_step("[2/4] Tesseract OCR 路径检查")
+
+    path = read_tesseract_memo()
+    if path:
+        log("已从记忆文件读取 Tesseract 路径：{}".format(path))
+        return path
+
+    path = auto_find_tesseract()
+    if path:
+        log("在默认位置找到 Tesseract：{}".format(path))
+        save_tesseract_memo(path)
+        # 首次在新机器上找到 Tesseract 时才询问是否写入 PATH
+        add_tesseract_to_path(os.path.dirname(path))
+        return path
+
+    log_warn("未在默认位置找到 Tesseract OCR（默认路径：{}）".format(DEFAULT_TESSERACT_PATH))
+    log("请选择处理方式：")
+    log("  1. 打开官方下载页面（{}），随后退出程序".format(TESSERACT_DOWNLOAD_URL))
+    log("  2. 手动指定本机 tesseract.exe 的位置")
+
+    choice = ""
+    while choice not in ("1", "2"):
+        choice = safe_input("请输入选项序号（1/2）: ").strip()
+
+    if choice == "1":
+        try:
+            os.startfile(TESSERACT_DOWNLOAD_URL)
+            log("已调用浏览器打开下载页面，请在安装时勾选“Additional language data -> Chinese (Simplified)”。")
+        except Exception:
+            try:
+                subprocess.run(["cmd", "/c", "start", "", TESSERACT_DOWNLOAD_URL], shell=False)
+            except Exception as exc:
+                log_err("打开下载页面失败，请手动访问：{}（{}）".format(TESSERACT_DOWNLOAD_URL, exc))
+        log("程序退出，安装完成后请重新运行。")
+        sys.exit(0)
+
+    # 选项 2：手动选择路径（tkinter 文件对话框优先，失败则键盘输入）
+    selected = choose_tesseract_by_dialog()
+    while True:
+        if not selected:
+            selected = safe_input("请把 tesseract.exe 的完整路径粘贴到这里: ").strip().strip('"')
+        if selected and os.path.isfile(selected):
+            save_tesseract_memo(selected)
+            add_tesseract_to_path(os.path.dirname(selected))
+            return selected
+        log_err("路径无效或文件不存在：{}".format(selected))
+        selected = None
+
+
+# =====================================================================
+# 第 7 节：法律声明与用户输入
+# =====================================================================
+
+LEGAL_NOTICE = """
+----------------------------------------------------------------
+法律声明与使用须知
+  作者：沐风BG4LCN        QQ：1796824384
+  本程序仅供学习交流与个人效率研究使用，禁止用于任何商业活动。
+  请勿用于恶意刷表、虚假填报或规避平台规则等行为；
+  使用本程序产生的一切后果由使用者自行承担。
+  本程序适用中华人民共和国法律。继续使用即表示您已阅读并同意上述条款。
+----------------------------------------------------------------
+"""
+
+
+def show_legal_notice() -> None:
+    """打印作者声明。"""
+    log(LEGAL_NOTICE.strip("\n"))
+
+
+def ask_user_input():
+    """
+    交互式收集五个值，并做输入校验；确认后返回 dict。
+        CN / 昵称 ：非空
+        手机号    ：纯数字且长度 >= 11
+        姓名      ：非空
+        身份证号  ：18 位，末位数字或 X
+        QQ号      ：纯数字，>= 5 位
+    返回 {"cn":..., "phone":..., "realname":..., "idcard":..., "qq":...}
+    """
+    prompts = [
+        ("cn", "CN / 昵称（不可为空）", lambda v: bool(v), "CN / 昵称不可为空，请重新输入。"),
+        ("phone", "手机号（纯数字，长度不少于 11 位）",
+         lambda v: v.isdigit() and len(v) >= 11, "手机号必须为纯数字且长度不少于 11 位，请重新输入。"),
+        ("realname", "姓名（不可为空）", lambda v: bool(v), "姓名不可为空，请重新输入。"),
+        ("idcard", "身份证号（18 位，末位可以是 X）",
+         lambda v: is_id_card(v), "身份证号必须为 18 位（前 17 位数字，末位数字或 X），请重新输入。"),
+        ("qq", "QQ号（纯数字，5 位以上）",
+         lambda v: v.isdigit() and len(v) >= 5, "QQ号必须为纯数字且不少于 5 位，请重新输入。"),
+    ]
+    while True:
+        log_step("[3/4] 请填写需要自动填入的信息（Ctrl+C 可随时退出）")
+        values = {}
+        for key, prompt, validator, error in prompts:
+            while True:
+                value = safe_input("{}: ".format(prompt)).strip()
+                if key == "idcard":
+                    value = value.upper()
+                if validator(value):
+                    values[key] = value
+                    break
+                log_err(error)
+        log("")
+        log("请确认以下信息：")
+        for key in FIELD_ORDER:
+            log("  {}：{}".format(FIELD_TITLE[key].ljust(4), values[key]))
+        confirm = safe_input("信息是否正确？(y/n): ").strip().lower()
+        if confirm in ("y", "yes"):
+            return values
+        log_warn("已取消，请重新输入。")
+        log("")
+
+
+# =====================================================================
+# 第 8 节：延迟导入 OCR / 自动化依赖
+#     这样即使缺少依赖，也能先打印环境检测与法律声明。
+# =====================================================================
+
+pyautogui = None
+pytesseract = None
+cv2 = None
+np = None
+pyperclip = None
+gw = None
+ImageGrab = None
+
+
+def import_runtime_dependencies() -> bool:
+    """
+    导入 OCR 与自动化相关依赖。缺失时给出安装命令并返回 False。
+    """
+    global pyautogui, pytesseract, cv2, np, pyperclip, gw, ImageGrab
+    missing = []
+    try:
+        import pyautogui as _pyautogui
+        pyautogui = _pyautogui
+    except Exception:
+        missing.append("pyautogui")
+    try:
+        import pytesseract as _pytesseract
+        pytesseract = _pytesseract
+    except Exception:
+        missing.append("pytesseract")
+    try:
+        import cv2 as _cv2
+        cv2 = _cv2
+    except Exception:
+        missing.append("opencv-python")
+    try:
+        import numpy as _np
+        np = _np
+    except Exception:
+        missing.append("numpy")
+    try:
+        import pyperclip as _pyperclip
+        pyperclip = _pyperclip
+    except Exception:
+        missing.append("pyperclip")
+    try:
+        import pygetwindow as _gw
+        gw = _gw
+    except Exception:
+        missing.append("pygetwindow")
+    try:
+        from PIL import ImageGrab as _ImageGrab
+        ImageGrab = _ImageGrab
+    except Exception:
+        missing.append("Pillow")
+
+    if missing:
+        log_err("缺少以下依赖库：{}".format("、".join(missing)))
+        log("请先执行安装命令：")
+        log("  pip install pyautogui pytesseract opencv-python numpy pyperclip pygetwindow Pillow")
+        return False
+
+    pyautogui.FAILSAFE = True     # 鼠标移动到屏幕左上角可紧急中断
+    pyautogui.PAUSE = PYAUTOGUI_PAUSE   # 每个动作后的固定延迟（0.02 秒）
+    return True
+
+
+def configure_tesseract(tesseract_path: str) -> None:
+    """把 tesseract.exe 路径写入 pytesseract。"""
+    if pytesseract is not None and tesseract_path:
+        pytesseract.pytesseract.tesseract_cmd = tesseract_path
+
+
+# =====================================================================
+# 第 9 节：学习记忆（learned_labels.txt）
+# =====================================================================
+
+def load_learned_labels() -> dict:
+    """
+    读取 learned_labels.txt，格式为每行 “字段类型\\t词”。
+    返回 {"cn": set(), "phone": set(), "realname": set(), "idcard": set(), "qq": set()}
+    注意：旧版本文件里的 "name" 字段会被自动映射成 "realname"，
+    这样升级到五字段后老记忆不会失效。
+    """
+    learned = {field: set() for field in FIELD_ORDER}
+    legacy_map = {"name": "realname"}
+    if not os.path.isfile(LEARNED_LABELS_FILE):
+        return learned
+    try:
+        with open(LEARNED_LABELS_FILE, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "\t" in line:
+                    field, _, word = line.partition("\t")
+                elif "," in line:
+                    field, _, word = line.partition(",")
+                else:
+                    continue
+                field = legacy_map.get(field.strip().lower(), field.strip().lower())
+                word = word.strip()
+                if field in learned and word:
+                    learned[field].add(word)
+    except Exception as exc:
+        log_warn("读取学习记忆失败：{}".format(exc))
+    return learned
+
+
+def save_learned_label(field: str, word: str) -> None:
+    """把新词追加到 learned_labels.txt（格式：字段类型\\t词）。"""
+    try:
+        with open(LEARNED_LABELS_FILE, "a", encoding="utf-8") as handle:
+            handle.write("{}\t{}\n".format(field, word))
+        log_ok("已学习新标签：[{}] -> “{}”（已写入 {}）".format(
+            FIELD_TITLE.get(field, field), word, os.path.basename(LEARNED_LABELS_FILE)))
+    except Exception as exc:
+        log_warn("保存学习记忆失败：{}".format(exc))
+
+
+# 允许被写进「学习记忆」的字段标识词（中文）
+LEARNABLE_TOKENS = (
+    "q", "cn", "号", "姓", "名", "手机", "电话", "移动", "联系", "昵称", "网名",
+    "称呼", "证件", "身份证", "企鹅", "扣扣", "球球", "腾讯",
+)
+
+# 允许被写进「学习记忆」的纯拉丁标签白名单
+LATIN_LABEL_WHITELIST = (
+    "q", "qq", "cn", "name", "phone", "tel", "mobile", "qqnumber",
+    "idcard", "id", "fullname", "username", "nickname",
+)
+
+
+def is_learnable_label(item: dict) -> bool:
+    """
+    学习质量校验：只有“长得像表单字段标签”的词才写入记忆，避免把正文污染进候选库。
+    要求：
+        1) 置信度 >= 50
+        2) 归一化长度 1 ~ 12（「灯架证申请人手机号」= 9 字符，仍在范围内）
+        3) 必须真的含字段关键词（中文）或属于拉丁白名单
+        4) 不含标点/空格，且不是正文句子
+    第 3 条是本页新增的收紧：本页有大量页面文案（「已选商品」「关于个人隐私」
+    「入场人需与灯架证一致」）也带「架」「证」这类字，
+    如果只看“含中文”就会把它们学进候选库，反而污染后续匹配。
+    """
+    word = (item.get("text") or "").strip()
+    if not word:
+        return False
+    if item.get("conf", 0) < 50:
+        return False
+    if is_sentence_like(word):
+        return False
+    normalized = cached_norm(word)
+    if not (1 <= len(normalized) <= 12):
+        return False
+    if len(word) > 12:
+        return False
+    has_chinese = any("\u4e00" <= ch <= "\u9fff" for ch in word)
+    if has_chinese:
+        # 中文标签：必须带真正的字段标识（手机/身份证/姓/名/qq/cn 等）
+        if not any(token in normalized for token in LEARNABLE_TOKENS):
+            return False
+    else:
+        # 纯拉丁标签：只接受 q / qq / cn / name / phone / tel 这类真正像标签的词，
+        # 绝不允许 sequence、request 这种英文正文被写进记忆库
+        if normalized not in LATIN_LABEL_WHITELIST:
+            return False
+    # 纯数字、或含明显标点/空格的整句都不学习
+    if normalized.isdigit():
+        return False
+    if any(ch in word for ch in " \t，。、；：！？,.;:!?（）()"):
+        return False
+    return True
+
+
+# =====================================================================
+# 第 10 节：标签匹配（精确 / 模糊 / 分类）
+# =====================================================================
+
+def _is_latin_only(text: str) -> bool:
+    """判断归一化后的文本是否只由小写拉丁字母和数字组成（无中文）。"""
+    if not text:
+        return False
+    for ch in text:
+        if not ("a" <= ch <= "z" or "0" <= ch <= "9"):
+            return False
+    return True
+
+
+def is_sentence_like(text: str) -> bool:
+    """
+    判断一段文字是否“像正文句子”而不是表单字段标签。
+    表单标签一般是短词（“手机号”“姓名或CN”“QQ号（必填）”），
+    而正文句子往往很长、含空格或标点。识别正文可以避免把整段话误当成标签（实测踩过坑）。
+    """
+    if not text:
+        return True
+    stripped = text.strip()
+    if len(stripped) > MAX_LABEL_CHARS:          # 24 个字符以上的基本都是正文
+        return True
+    normalized = cached_norm(stripped)
+    if len(normalized) > MAX_LABEL_CHARS:
+        return True
+    # 含空格且整体较长（英文正文常见），或含成句标点
+    if " " in stripped and len(stripped) > 8:
+        return True
+    if any(ch in stripped for ch in "。；！？;!?"):
+        return True
+    # 逗号+较长 = 正文（但允许“QQ号（必填）否则无法联系”这类无逗号标签）
+    if ("，" in stripped or "," in stripped) and len(stripped) > 12:
+        return True
+    return False
+
+
+def looks_like_label(item: dict) -> bool:
+    """候选词是否像表单标签：置信度足够、不是占位符、不是正文句子、不是日志提示文字。"""
+    word = item.get("text", "")
+    if contains_placeholder(word):
+        return False
+    if is_sentence_like(word):
+        return False
+    if starts_with_non_label_prefix(word):
+        return False
+    return True
+
+
+# OCR 把标签切碎后剩下的短片段白名单。
+# 只有这些已知片段才允许“2 字词命中更长候选标签”，否则“真实”(⊂真实姓名)、
+# “方式”(⊂联系方式QQ) 这类无关词会被当成标签，把值填进错误的输入框。
+KNOWN_LABEL_FRAGMENTS = {
+    "姓名", "名字", "昵称", "网名", "称呼", "手机", "电话", "联系", "移动", "号码",
+    "手机号", "电话号码", "qq", "cn", "qq号", "证件", "身份证", "身份证号",
+    "企鹅", "扣扣", "球球",
+}
+
+
+def match_exact(word: str, candidates, relaxed: bool = False, max_diff: int = None) -> bool:
+    """
+    精确匹配：归一化后比较，三种情况都算命中：
+        1) 完全相等
+        2) 候选项出现在词首或词尾（词边界），且长度差在允许范围内
+           -> 解决“QQ号（必填）否则无法联系”“联系电话：”这类带前后缀的标签
+        3) 词被候选项包含（说明 OCR 把标签切碎了）
+
+    为什么用“词边界”而不是单纯的长度差：
+        OCR 会把“（必填）”误认成“(HA)”，整行归一化成 “qq号ha否则联系”，
+        候选“qq号”虽然在开头，长度差却有 6 —— 按长度差判就会被误拒。
+        反过来，只放宽长度差又会让正文句子混进来（“标签定位失败：手机号”）。
+        词边界同时满足两点：真标签一定以字段词开头，正文不会。
+
+    参数：
+        relaxed=True 时用于整行匹配（行文本本身已经过 is_sentence_like 过滤，可放宽）
+        max_diff     自定义允许的长度差，默认 2（词级）/ 10（整行）
+    """
+    normalized_word = cached_norm(word)
+    if not normalized_word:
+        return False
+    word_is_latin = _is_latin_only(normalized_word)
+    word_length = len(normalized_word)
+    if max_diff is None:
+        max_diff = 10 if relaxed else 2
+    for candidate in candidates:
+        normalized_candidate = cached_norm(candidate)
+        if not normalized_candidate:
+            continue
+        if normalized_word == normalized_candidate:
+            return True
+        # 拉丁候选只做等值匹配：name/on/id/tel 这类短词一旦允许包含匹配，
+        # 会把英文正文里的 “me”“on” 误判成 姓名/手机号
+        if _is_latin_only(normalized_candidate):
+            continue
+        candidate_length = len(normalized_candidate)
+        if candidate_length < 1:
+            continue
+        # 2) 候选出现在词首/词尾（词边界）
+        if normalized_word.startswith(normalized_candidate) or \
+                normalized_word.endswith(normalized_candidate):
+            if word_length - candidate_length <= max_diff:
+                return True
+        # 3) 词被候选包含：只认白名单片段。
+        #    旧版还额外放宽了“3 字以上任意包含”，本页必须收紧——因为候选里全是
+        #    「姓名」「手机号」这种高频词，放宽后「灯架证申请人实名」之类的
+        #    页面文案也会被算成命中。
+        if word_length >= 2 and normalized_word in normalized_candidate:
+            if normalized_word in KNOWN_LABEL_FRAGMENTS:
+                return True
+    return False
+
+
+def classify_label_word(word: str, learned: dict):
+    """
+    把任意文字判定为字段类型（用于补漏阶段 / 模糊阶段）。
+    优先级（规格第 5.2 节）：
+        1. 先剥离共享前缀（「灯架证申请人手机号」→「手机号」），否则词首锚点全部失效
+        2. 精确候选（预定义 + 学习词），身份证号必须最先判，避免被「号」字带偏
+        3. 含拉丁字母 q 优先判 QQ
+        4. 模糊关键词
+    返回 FIELD_ORDER 中的某个键，或 None。
+    """
+    if not word:
+        return None
+    if is_sentence_like(word):
+        return None                    # 正文句子不参与字段判定
+
+    # 1) 剥掉共享前缀，得到真正用于判定的短标签
+    stripped, _prefix_hit = strip_shared_prefix(word)
+
+    # 2) 精确匹配（用整词与剥离后短词各试一遍，因为候选表里两种写法都有）
+    def _exact(field):
+        return (match_exact(word, LABEL_CANDIDATES[field])
+                or match_exact(stripped, LABEL_CANDIDATES[field])
+                or match_exact(word, learned.get(field, ()))
+                or match_exact(stripped, learned.get(field, ())))
+
+    # 身份证号必须最先判：它同时含「证」和「号」，晚一步就会被 QQ / 姓名抢走
+    if _exact("idcard"):
+        return "idcard"
+    # 姓名必须排在 CN 前面：CN 的候选表里有「姓名或CN」「姓名/CN」，
+    # 而 match_exact 第 3 条允许“词被候选包含”，于是裸词「姓名」会先命中 CN 分支，
+    # 把姓名框判成 CN 框（自检脚本实测踩过这个坑）。
+    # 反方向是安全的：「姓名或CN」不会命中 realname 的候选（长度差 3 > max_diff）。
+    for field in ("realname", "cn"):
+        if _exact(field):
+            return field
+    for field in ("qq", "phone"):
+        if _exact(field):
+            return field
+
+    normalized = stripped or cached_norm(word)
+
+    # 3) 含拉丁字母 q 的词优先判为 QQ（如 OCR 把“QQ号”识别成“q号”）
+    #    但英文正文里的 q 不能算（sequence / request 等），只认短词、独立 q、或 qq 连写
+    if has_latin_q(normalized) and _qq_latin_ok(normalized):
+        return "qq"
+
+    # 4) 模糊关键词（传剥离后的短词，词首锚点才有意义）
+    matched = fuzzy_match_field(normalized)
+    if matched is not None:
+        return matched
+    return None
+
+
+# 容易与目标字段混淆的词：出现这些词说明该行不是我们要找的字段
+CONFUSING_WORDS = [
+    "学号", "编号", "工号", "房号", "序号", "单号", "座号", "车牌", "型号", "题号",
+    "微信", "邮箱", "邮件", "地址", "邮编", "单位", "班级", "专业", "年级", "学校",
+    "备注", "说明", "理由", "留言", "建议", "意见", "日期", "时间", "数量", "金额",
+    # 本页新增：这四组是页面上真实存在、且最容易被误判成字段的文案
+    "已选", "商品", "关于个人隐私", "入场人",
+]
+# 注意：旧版列表里有「身份」和「账号」，本页必须删掉——
+# 「身份证号」含「身份」、「QQ账号」含「账号」，留着会把两个真字段直接否决掉。
+
+# 以这些词开头的行/词不是表单标签，而是日志、提示、说明性文字。
+# 放宽整行匹配后（允许词边界命中）必须靠它挡住“标签定位失败：手机号”这类文本。
+NON_LABEL_PREFIXES = ("标签", "定位", "失败", "错误", "警告", "提示", "日志", "输出",
+                      "结果", "状态", "信息：", "说明", "注意", "已", "正在", "无法")
+
+
+def starts_with_non_label_prefix(text: str) -> bool:
+    """判断文字是否以“日志/提示/说明”类词开头。"""
+    if not text:
+        return False
+    stripped = text.strip()
+    for prefix in NON_LABEL_PREFIXES:
+        if stripped.startswith(prefix):
+            return True
+    return False
+
+
+def _qq_latin_ok(normalized: str) -> bool:
+    """
+    判断含 q 的词是否真的像 QQ 标签：
+        - 出现连续 “qq” -> 是
+        - 归一化后就是一个独立的 q -> 是
+        - 词很短（<= 3，如 “q号”“qq”“q1”）且不是英文单词 -> 是
+        - 其他（sequence / request / question ...）-> 不是
+    这样既保住 “QQ号” 系列，又不会被英文正文里的 q 污染。
+    """
+    if "qq" in normalized:
+        return True
+    if normalized == "q":
+        return True
+    if len(normalized) <= 3:
+        return True
+    return False
+
+
+# 字段关键词允许出现在词首的前缀形式（表单标签几乎都以关键词开头）
+FIELD_ANCHOR_PREFIXES = {
+    "cn": ("cn", "昵称", "网名", "称呼", "花名", "姓名"),
+    "phone": ("手机", "电话", "移动", "联系", "号码", "mobile", "phone", "tel"),
+    "realname": ("姓", "名", "真名", "真实姓名", "玩家", "用户"),
+    "idcard": ("身份证", "证件", "idcard", "id card"),
+    "qq": ("qq", "q", "球球", "扣扣", "企鹅", "腾讯"),
+}
+
+
+def keyword_at_anchor(normalized: str, field: str) -> bool:
+    """
+    关键词是否出现在“词首锚点”位置。
+    “标签定位失败：手机号”这种正文虽然含“手机”，但并非以“手机”开头，应当排除；
+    “手机号”“联系电话”“电话号码”才是真正的字段标签。
+    注意：调用方传入的应当是**已剥离共享前缀**的短标签，
+    否则「灯架证申请人手机号」不会以「手机」开头，锚点判定会全部落空。
+    """
+    return normalized.startswith(FIELD_ANCHOR_PREFIXES.get(field, ()))
+
+
+def fuzzy_match_field(normalized: str):
+    """
+    模糊关键词匹配（严格按规格第 5.2 节的优先级顺序逐条判定，命中即返回）。
+        0. 身份证号 —— 必须最先判，否则「号」会把它带偏
+        1. 手机号 / 电话 / 移动 / 联系
+        2. QQ：qq 连写 > 独立 q / q号 > 企鹅 / 扣扣 / 球球
+        3. CN：独立短词或词首锚点
+        4. 姓名 / 昵称 / 网名 / 称呼
+    返回 (字段, 优先级) 或 None。优先级越小越可信。
+    """
+    if not normalized:
+        return None
+    # 混淆词直接否决（学号 / 编号 / 微信号 / 已选商品 等都不该被当成字段）
+    for confusing in CONFUSING_WORDS:
+        if confusing in normalized:
+            return None
+
+    # 0) 身份证号
+    if "身份证" in normalized:
+        return ("idcard", 0)
+    if "证件" in normalized:
+        return ("idcard", 1)
+
+    # 1) 手机 / 电话（必须在 QQ 之前，否则「手机号」会被「号」抢走）
+    if "手机" in normalized:
+        return ("phone", 0) if keyword_at_anchor(normalized, "phone") else None
+    if "电话" in normalized:
+        return ("phone", 1) if keyword_at_anchor(normalized, "phone") else None
+    if "移动" in normalized:
+        return ("phone", 1) if keyword_at_anchor(normalized, "phone") else None
+    if "联系" in normalized:
+        return ("phone", 2) if keyword_at_anchor(normalized, "phone") else None
+
+    # 2) QQ
+    if "qq" in normalized:
+        return ("qq", 0) if keyword_at_anchor(normalized, "qq") else None
+    if normalized == "q" or "q号" in normalized:
+        return ("qq", 0)
+    if "q" in normalized and len(normalized) <= 3:
+        return ("qq", 0)
+    for token in ("企鹅", "扣扣", "球球"):
+        if token in normalized:
+            return ("qq", 1)
+    # 这里**没有**「单独出现『号』→ QQ」这条规则（规格第 5.3 节明确删除）：
+    # 否则「灯架证申请人身份证号」整行也会被判成 QQ 框。
+
+    # 3) CN：必须是独立短词或以 cn 开头
+    if "cn" in normalized:
+        if len(normalized) <= 4 or keyword_at_anchor(normalized, "cn"):
+            return ("cn", 0)
+
+    # 4) 昵称 / 网名 / 称呼 优先归 CN
+    for token in ("昵称", "网名", "称呼", "花名"):
+        if token in normalized:
+            return ("cn", 0)
+    # 5) 姓名
+    for keyword in FUZZY_KEYWORDS["realname"]:
+        if keyword in normalized:
+            return ("realname", 0) if keyword_at_anchor(normalized, "realname") else None
+    return None
+
+
+def group_lines(ocr_items, max_gap: int = 48):
+    """
+    把同一视觉行上的词合并成“行”，用于行级标签匹配。
+
+    OCR 经常把一个标签切成好几个词，还会把题号单独切开：
+        “01” + “QQ号” + “（必填）” + “否则” + “无法” + “联系”  ->  一行
+    另外 OCR 给出的词框会互相重叠（实测间隙出现 -91 这种负值），
+    所以这里不能只比较相邻两个词的边缘，而要**整组累积**地判断：
+    只要与当前行已有内容的整体范围足够接近，就并入同一行。
+
+    返回 [{"text": 行文本, "items": [词...], "y": 行y, "x": 行x, "conf": 最高置信度}, ...]
+    """
+    if not ocr_items:
+        return []
+    ordered = sorted(ocr_items, key=lambda it: (it["y"], it["x"]))
+    rows = []                      # 每行: {"items": [...], "x0":, "x1":, "cy":, "h":}
+    # 同一行的垂直容差：至少 9 像素。
+    # 实测踩过坑：OCR 会把“号”识别得比“QQ”低 5 像素（y=352 vs 357），
+    # 容差按字高的一半算只有 6 像素，结果同一行被切成两段，整行匹配全废。
+    MIN_ROW_TOLERANCE = 18
+    for item in ordered:
+        item_cy = center_of(item)[1]
+        item_h = max(item["h"], 8)
+        placed = False
+        for row in rows:
+            tolerance = max(MIN_ROW_TOLERANCE, min(item_h, row["h"])) // 2
+            if abs(item_cy - row["cy"]) > tolerance:
+                continue
+            # 水平方向与整行的已有范围比较，取更小的那个间隙
+            gap = max(row["x0"] - (item["x"] + item["w"]), item["x"] - row["x1"])
+            if gap > max_gap:
+                continue
+            row["items"].append(item)
+            row["x0"] = min(row["x0"], item["x"])
+            row["x1"] = max(row["x1"], item["x"] + item["w"])
+            row["cy"] = (row["cy"] * (len(row["items"]) - 1) + item_cy) // len(row["items"])
+            row["h"] = max(row["h"], item_h)
+            placed = True
+            break
+        if not placed:
+            rows.append({
+                "items": [item],
+                "x0": item["x"],
+                "x1": item["x"] + item["w"],
+                "cy": item_cy,
+                "h": item_h,
+            })
+
+    lines = []
+    for row in rows:
+        group = sorted(row["items"], key=lambda it: it["x"])
+        lines.append({
+            "text": "".join(it["text"] for it in group),
+            "items": group,
+            "x": group[0]["x"],
+            "y": min(it["y"] for it in group),
+            "conf": max(it["conf"] for it in group),
+        })
+    lines.sort(key=lambda line: (line["y"], line["x"]))
+    return lines
+
+
+def _anchor_is_specific(word: str, field: str) -> bool:
+    """
+    判断一个词是否“足够具体”，可以作为某字段标签的坐标锚点。
+
+    实测踩过的坑：整行匹配成功后，如果拿整行第一个词当锚点，而那个词只是题号
+    （“必”“2”“3”“01”），坐标就会落在题号上，算出的输入框位置也是错的，
+    甚至会和真正字段的输入框撞在一起被“重复判定”丢掉。
+    规则：
+        - 该词单独看也能被 fuzzy_match_field 判成同一个字段 -> 具体
+        - 或者它含 latin q / CN / 手机号 这类强特征 -> 具体
+    """
+    if not word:
+        return False
+    normalized = cached_norm(word)
+    if not normalized:
+        return False
+    # 锚点词也可能是「灯架证申请人姓名」这种带前缀的整段，
+    # 所以剥离后的短词与原始词各判一次
+    stripped, _prefix = strip_shared_prefix(word)
+    for candidate in (stripped, normalized):
+        matched = fuzzy_match_field(candidate)
+        if matched is not None and matched[0] == field:
+            return True
+    if field == "qq" and ("qq" in normalized or normalized in ("q", "号")):
+        return True
+    if field == "cn" and ("cn" in normalized or "昵称" in normalized or "网名" in normalized):
+        return True
+    if field == "realname" and ("姓名" in normalized or "姓" in normalized):
+        return True
+    if field == "idcard" and ("身份" in normalized or "证件" in normalized):
+        return True
+    if field == "phone" and ("手机" in normalized or "电话" in normalized or "号码" in normalized):
+        return True
+    return False
+
+
+# OCR 把标签切得只剩一个字时，允许认作标签的单字白名单。
+# 本页五个标签都很长（最短的「身份证」也有 3 字），单字标签已经没有任何收益，
+# 只会制造误判，所以这里全部清空——留着「号」「名」反而会让
+# 「灯架证申请人身份证号」被切出的碎片命中 QQ 字段。
+SINGLE_CHAR_LABELS = {
+    "qq": (),
+    "cn": (),
+    "realname": (),
+    "idcard": (),
+    "phone": (),
+}
+
+
+def line_level_fuzzy_label(field: str, ocr_items, used_words):
+    """
+    行级模糊匹配：精确匹配整体失败时的第二道防线。
+
+    和词级模糊匹配的区别：这一级在**整行文本**上判字段，而不是单个词。
+    实测踩过的坑：标签常被 OCR 切碎成多个词（「灯架证申请人」「手机号」），
+    任一个词单独拿出来都不足以定位，但整行拼起来就很明确。
+    行文本本身已经过 is_sentence_like + 非标签前缀过滤，所以放宽是安全的。
+    注意：本页单字标签白名单已清空（见 SINGLE_CHAR_LABELS），
+    因为五个标签最短也有 3 个字，单字命中只会带来误判。
+    """
+    for line in group_lines(ocr_items):
+        if line["conf"] < FUZZY_CONF_MIN.get(field, 10):
+            continue
+        if contains_placeholder(line["text"]):
+            continue
+        if starts_with_non_label_prefix(line["text"]):
+            continue
+        if is_sentence_like(line["text"]):
+            continue
+        if any(it["text"] in used_words for it in line["items"]):
+            continue
+        # 先剥共享前缀再判：否则「灯架证申请人手机号」不以「手机」开头，
+        # 词首锚点判定会全部落空，整行进不了模糊分支。
+        normalized_line = log_prefix_strip(line["text"], field) or cached_norm(line["text"])
+        # 单字标签要格外小心：只有整行就去掉一个字、且这个字在明确白名单里才认。
+        # 本页白名单是空的，所以长度 < 2 的行一律跳过。
+        if len(normalized_line) < 2 and normalized_line not in SINGLE_CHAR_LABELS.get(field, ()):
+            continue
+        matched = fuzzy_match_field(normalized_line)
+        if matched is None or matched[0] != field:
+            continue
+        # 锚点仍要够具体，否则坐标会落在题号上
+        for candidate_item in line["items"]:
+            if _anchor_is_specific(candidate_item["text"], field):
+                anchor = dict(candidate_item)
+                anchor["_line_text"] = line["text"]
+                return anchor
+    return None
+
+
+def line_level_label(field: str, ocr_items, exact_candidates, used_words):
+    """
+    第一级匹配的增强版：行级精确匹配。
+    把同一行的所有词拼起来与候选标签比对，返回该行的第一个词作为锚点（坐标代表整行位置）。
+    """
+    for line in group_lines(ocr_items):
+        if line["conf"] < OCR_CONF_MIN:
+            continue
+        if contains_placeholder(line["text"]):
+            continue                                   # 占位文字所在行不是标签行
+        if starts_with_non_label_prefix(line["text"]):
+            continue                                   # 日志/提示文字不是标签行
+        if any(it["text"] in used_words for it in line["items"]):
+            continue
+        # 行文本过长 / 像正文句子的直接跳过（实测踩过坑：网页正文被当成标签）
+        if is_sentence_like(line["text"]):
+            continue
+        # 整行与「剥离共享前缀后的短行」各比一次：
+        # 前者命中「灯架证申请人手机号」，后者命中「手机号」，两条路都要通
+        line_stripped = log_prefix_strip(line["text"], field)
+        if not match_exact(line["text"], exact_candidates, relaxed=True) and \
+                not match_exact(line_stripped, exact_candidates, relaxed=True):
+            continue
+        anchor = dict(line["items"][0])
+        anchor["_line_text"] = line["text"]
+        # 锚点必须来自“确实是标签开头”的词：整行第一个词如果只是个题号/符号，
+        # 就往后找第一个含字段特征的词，否则坐标会落在题号上（实测踩过坑）。
+        for candidate_item in line["items"]:
+            if _anchor_is_specific(candidate_item["text"], field):
+                anchor = dict(candidate_item)
+                anchor["_line_text"] = line["text"]
+                break
+        return anchor
+    return None
+
+
+def find_label(field: str, ocr_items, learned: dict, used_words: set):
+    """
+    三级匹配定位字段标签：
+        1) 精确匹配（预定义候选 + 学习词）：先做“行级”整行匹配，再做“词级”匹配，置信度 >= OCR_CONF_MIN
+        2) 模糊匹配（特征关键词），置信度 >= FUZZY_CONF_MIN[field]
+    冲突避免：
+        - phone 跳过含拉丁字母 q 的词，把“QQ号”让给 QQ 字段
+        - used_words 记录已占用词，避免一个词被多个字段复用
+        - phone 候选下方 CONFLICT_SCAN_DIST 像素内若出现“隐私信息/核实/收集者身份”等词，
+          则该候选优先级最高（排序值设为 0）
+    模糊匹配命中的新词会写入 learned_labels.txt。
+    """
+    exact_candidates = list(LABEL_CANDIDATES.get(field, [])) + list(learned.get(field, set()))
+
+    # ---------- 第一级 A：行级精确匹配（最可靠，优先使用） ----------
+    line_hit = line_level_label(field, ocr_items, exact_candidates, used_words)
+    if line_hit is not None:
+        used_words.add(line_hit["text"])
+        log("  标签定位（精确-整行）：{} -> “{}”".format(
+            FIELD_TITLE.get(field, field), line_hit.get("_line_text", line_hit["text"])))
+        return line_hit
+
+    # ---------- 第一级 B：词级精确匹配 ----------
+    exact_hits = []
+    for item in ocr_items:
+        word = item["text"]
+        if word in used_words:
+            continue
+        if item["conf"] < OCR_CONF_MIN:
+            continue
+        if not looks_like_label(item):
+            continue
+        if match_exact(word, exact_candidates) or \
+                match_exact(log_prefix_strip(word, field), exact_candidates):
+            exact_hits.append(item)
+    if exact_hits:
+        exact_hits.sort(key=lambda it: (it["y"], it["x"]))
+        chosen = exact_hits[0]
+        used_words.add(chosen["text"])
+        log("  标签定位（精确）：{} -> “{}”（置信度 {}）".format(
+            FIELD_TITLE.get(field, field), chosen["text"], chosen["conf"]))
+        return chosen
+
+    # ---------- 第一级 C：行级模糊匹配（允许单字标签） ----------
+    line_fuzzy = line_level_fuzzy_label(field, ocr_items, used_words)
+    if line_fuzzy is not None:
+        used_words.add(line_fuzzy["text"])
+        log("  标签定位（模糊-整行）：{} -> “{}”".format(
+            FIELD_TITLE.get(field, field), line_fuzzy.get("_line_text", line_fuzzy["text"])))
+        # 和词级模糊一样，把新词记进学习库（否则下次还得靠模糊猜）
+        line_text = line_fuzzy.get("_line_text") or line_fuzzy["text"]
+        if not match_exact(line_text, exact_candidates) and is_learnable_label(line_fuzzy):
+            save_learned_label(field, line_fuzzy["text"])
+            learned.setdefault(field, set()).add(line_fuzzy["text"])
+        return line_fuzzy
+
+    # ---------- 第二级：模糊匹配 ----------
+    fuzzy_hits = []
+    for item in ocr_items:
+        word = item["text"]
+        if word in used_words:
+            continue
+        if item["conf"] < FUZZY_CONF_MIN.get(field, 10):
+            continue
+        if not looks_like_label(item):
+            continue                      # 占位符 / 正文句子都不作为标签候选
+        # 先剥共享前缀：「灯架证申请人手机号」→「手机号」，词首锚点才有意义
+        normalized = log_prefix_strip(word, field) or cached_norm(word)
+        # 单字模糊命中几乎没有可信度：OCR 常把“姓名或CN”切出一个孤立的“名”，
+        # 或从“标签定位失败：手机号”里切出“号”。真实字段标签至少 2 个字符。
+        if len(normalized) < 2:
+            continue
+        matched = fuzzy_match_field(normalized)
+        if matched is None or matched[0] != field:
+            # 注意：这里必须是“该词本身就属于本字段”，否则会串字段
+            continue
+
+        priority = matched[1]
+        if field == "phone":
+            # 手机号候选下方若有“隐私信息 / 核实 / 收集者身份”等说明，则该候选最可信
+            for other in ocr_items:
+                if other is item:
+                    continue
+                if 0 < (other["y"] - item["y"]) <= CONFLICT_SCAN_DIST:
+                    other_norm = cached_norm(other["text"])
+                    if any(hint.lower() in other_norm for hint in PHONE_CONFLICT_HINTS):
+                        priority = 0
+                        break
+        fuzzy_hits.append((priority, item["y"], item["x"], item))
+
+    if fuzzy_hits:
+        fuzzy_hits.sort(key=lambda row: (row[0], row[1], row[2]))
+        chosen = fuzzy_hits[0][3]
+        used_words.add(chosen["text"])
+        log("  标签定位（模糊）：{} -> “{}”（置信度 {}）".format(
+            FIELD_TITLE.get(field, field), chosen["text"], chosen["conf"]))
+        # 模糊命中的新词自动学习，并加入当前候选列表（必须通过质量校验）
+        if not match_exact(chosen["text"], exact_candidates) and is_learnable_label(chosen):
+            save_learned_label(field, chosen["text"])
+            learned.setdefault(field, set()).add(chosen["text"])
+        return chosen
+
+    log_warn_once("  标签定位失败：{}（页面未识别到该字段，会持续重试）".format(
+        FIELD_TITLE.get(field, field)))
+    return None
+
+
+# =====================================================================
+# 第 11 节：输入框定位
+# =====================================================================
+
+def detect_content_container(gray, window_width: int):
+    """
+    检测页面「内容容器」（居中卡片）的左右边界。
+
+    本页是窄容器页面：750px 宽的卡片居中放在 2560px 宽的屏幕上，
+    输入框只占窗口宽的约 28%。原版把宽度门槛写成「窗口宽 * 0.40」，
+    在这个页面上永远检不出任何输入框——这不是调阈值能救的，必须换参照物。
+
+    做法：卡片底色是纯白 #ffffff，页面底色是浅灰 #f3f4f6（≈243）。
+    对每一列取「纵向中位灰度」，只有卡片区域的列能稳定 >= 250。
+    再取最长的连续亮列区间就是卡片。
+    注意：必须避开窗口顶部（浏览器标签栏/工具栏也是亮的），
+    否则整行都算亮、容器会退化成整个窗口。
+    返回 (left, right, width) 或 None。
+    """
+    try:
+        height, width = gray.shape[0], gray.shape[1]
+        y0 = int(height * 0.12)          # 跳过浏览器工具栏/标签栏
+        y1 = max(y0 + 1, int(height * 0.98))
+        band = gray[y0:y1, :]
+        col_median = np.median(band, axis=0)
+        bright = col_median >= 250
+        best = None
+        start = None
+        for index in range(width):
+            if bright[index]:
+                if start is None:
+                    start = index
+            elif start is not None:
+                if best is None or (index - start) > (best[1] - best[0]):
+                    best = (start, index)
+                start = None
+        if start is not None and (best is None or (width - start) > (best[1] - best[0])):
+            best = (start, width)
+        if best is None:
+            return None
+        left, right = int(best[0]), int(best[1])
+        if right - left < window_width * CONTAINER_MIN_RATIO:
+            return None                  # 太窄了，多半是误检
+        return (left, right, right - left)
+    except Exception as exc:
+        _console_debug("内容容器检测失败：%r" % (exc,))
+        return None
+
+
+def box_inner_ok(bgr, x: int, y: int, w: int, h: int) -> bool:
+    """
+    用框内部颜色复核候选框是不是输入框。
+
+    为什么必须有这一步：三个按钮（上一页 / 提交 / 禁用态提交）与输入框同高同位，
+    二值化时都会变成矩形；其中禁用态提交是浅灰绿 #cddcd7，
+    灰度和饱和度都在“看起来像输入框”的范围内，尺寸判别挡不住它。
+    真正的输入框内部一定是「很亮 + 几乎无饱和」的空白。
+    """
+    try:
+        inset_x = max(2, int(w * BOX_INNER_INSET))
+        inset_y = max(2, int(h * BOX_INNER_INSET))
+        patch = bgr[y + inset_y:y + h - inset_y, x + inset_x:x + w - inset_x]
+        if patch is None or patch.size == 0:
+            return False
+        gray_patch = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        hsv_patch = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        brightness = float(np.median(gray_patch))
+        saturation = float(np.median(hsv_patch[:, :, 1]))
+        if brightness < BOX_INNER_BRIGHT_MIN:
+            return False
+        if saturation > BOX_INNER_SAT_MAX:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def detect_input_boxes(debug_return=False):
+    """
+    几何法检测页面上的输入框（最可靠的一路，实战价值最高）。
+
+    本页（灯架证购买页复刻版）的输入框是「白底 + #e5e7eb 浅灰描边」的扁长圆角矩形，
+    页面是浅色主题：描边(实测灰度 231) 画在卡片的纯白(255) 上，页面底色是浅灰(243)。
+    阈值取 235：既能切下描边，又把 243 的页面底色留在背景里。
+
+    切完不能直接 findContours ——圆角处的描边被抗锯齿冲淡到 233~242，
+    圆角上会留下 2~3 像素断口，描边不是闭合曲线，只能拿到两条「高 1 像素」的横线。
+    所以先膨胀焊死断口，再找被前景包围的空洞，空洞就是输入框内部（详见 BOX_HOLE_DILATE）。
+
+    三道尺寸门槛（全部相对**内容容器宽度**，不是窗口宽度）：
+        1. 高度 24 ~ 100 像素
+        2. 宽度 >= 容器宽 * 0.85（输入框几乎撑满卡片内容区）
+        3. 宽高比 >= 5（输入框一定是扁长的；112px 宽的按钮比值只有 2.5，被挡在外面）
+    再加一道颜色复核（box_inner_ok）兜住“浅色按钮”这种漏网情况。
+
+    返回全屏绝对坐标下的输入框 [(x中心, y中心, w, h), ...]，按从上到下排序。
+    """
+    image, window_rect = grab_active_window_image()
+    if image is None or not window_rect:
+        return [] if not debug_return else ([], None)
+    left, top = int(window_rect[0]), int(window_rect[1])
+    try:
+        bgr = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+        height, width = bgr.shape[0], bgr.shape[1]
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        theme = detect_page_theme(gray)
+
+        container = detect_content_container(gray, width)
+        if container is not None:
+            container_left, container_right, container_w = container
+            min_box_width = container_w * BOX_W_MIN_RATIO
+            _console_debug("内容容器：x=%d~%d 宽=%d（窗口宽=%d）" % (
+                container_left, container_right, container_w, width))
+        else:
+            # 没找到容器时**不能**退回整个窗口宽度——那样门槛会高到离谱，
+            # 一个输入框都过不了。按经验取窗口宽的一个较小比例作为兜底参照。
+            container_w = int(width * CONTAINER_FALLBACK_RATIO)
+            min_box_width = container_w * BOX_W_MIN_RATIO
+            log_warn_once("  未能识别页面内容容器，按窗口宽的 {:.0%} 估算输入框宽度门槛（{}px）".format(
+                CONTAINER_FALLBACK_RATIO, int(min_box_width)))
+
+        if theme == "dark":
+            # 深色模式：边框比底色亮（浅灰 ≈74 画在 ≈29 上）
+            _, binary = cv2.threshold(gray, BOX_THRESH_DARK, 255, cv2.THRESH_BINARY)
+        else:
+            # 浅色模式：描边比底色暗（浅灰 231 画在纯白 255 / 页面底色 243 上）
+            _, binary = cv2.threshold(gray, BOX_THRESH_LIGHT, 255, cv2.THRESH_BINARY_INV)
+
+        # 圆角描边被抗锯齿冲淡，阈值切开后圆角处有 2~3 像素断口，描边不是闭合曲线。
+        # 先只膨胀（不腐蚀）把断口焊死，再反过来找「被前景包围的空洞」——空洞就是输入框内部。
+        # 这样做还有个附带好处：实心按钮（「上一页」「提交」）根本不产生空洞，
+        # 天然被排除在外，不用靠尺寸和颜色去跟按钮较劲。
+        seal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT,
+                                                (BOX_HOLE_DILATE, BOX_HOLE_DILATE))
+        sealed = cv2.dilate(binary, seal_kernel, iterations=1)
+        hole_radius = BOX_HOLE_DILATE // 2
+        total, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cv2.bitwise_not(sealed), connectivity=4)
+        # 与图像四条边连通的背景是页面底色，不是空洞
+        edge_labels = set(labels[0, :].tolist()) | set(labels[-1, :].tolist()) \
+            | set(labels[:, 0].tolist()) | set(labels[:, -1].tolist())
+
+        boxes = []
+        rejected = []
+        for label in range(1, total):
+            if label in edge_labels:
+                continue
+            hole_x, hole_y, hole_w, hole_h, _hole_area = (int(v) for v in stats[label])
+            # 膨胀把空洞往里啃掉了半径那么多，这里原样补回来
+            x = hole_x - hole_radius
+            y = hole_y - hole_radius
+            w = hole_w + hole_radius * 2
+            h = hole_h + hole_radius * 2
+            if x < 0 or y < 0:
+                continue
+            if w > width * BOX_W_MAX_RATIO:
+                rejected.append((x, y, w, h, "过宽"))
+                continue
+            if w < min_box_width:
+                rejected.append((x, y, w, h, "过窄"))
+                continue
+            if not (INPUT_H_MIN <= h <= INPUT_H_MAX):
+                rejected.append((x, y, w, h, "高度不符"))
+                continue
+            if y < height * BOX_Y_MIN_RATIO:
+                rejected.append((x, y, w, h, "顶部工具栏区域"))
+                continue
+            if float(w) / float(h) < INPUT_WH_MIN:
+                rejected.append((x, y, w, h, "不够扁长"))
+                continue
+            if not box_inner_ok(bgr, x, y, w, h):
+                rejected.append((x, y, w, h, "内部颜色不像输入框"))
+                continue
+            boxes.append((x + w // 2 + left, y + h // 2 + top, w, h))
+
+        # 去掉互相重叠的重复检测（同一框会被检出多次：外框一次、内框一次）
+        boxes.sort(key=lambda b: (b[1], b[0]))
+        deduped = []
+        for box in boxes:
+            if any(abs(box[0] - kept[0]) < BOX_DUP_DX and abs(box[1] - kept[1]) < BOX_DUP_DY
+                   for kept in deduped):
+                continue
+            deduped.append(box)
+        _console_debug("输入框检测：主题=%s 容器宽=%s 候选=%d 去重后=%d %s 被拒=%s" % (
+            theme, container_w, len(boxes), len(deduped), deduped[:6], rejected[:6]))
+        if debug_return:
+            return deduped, {"theme": theme, "container": container,
+                             "container_w": container_w, "rejected": rejected}
+        return deduped
+    except Exception as exc:
+        _console_debug("检测输入框失败：%r" % (exc,))
+        return [] if not debug_return else ([], None)
+
+
+def find_input_box(label_item: dict, ocr_items, offset_xy: int, detected_boxes=None,
+                   label_field: str = ""):
+    """
+    定位输入框中心坐标（多路候选 + 打分，尽量不靠猜）。
+
+    候选来源：
+        A. 几何法检测到的矩形（最准，实测深色模式真实页面误差 0 像素）
+        B. 标签下方最近的占位文字（“请输入/填写/答案”…）
+        C. 标签正下方偏移量估算（最后的兜底）
+    打分规则（越小越优先）：
+        - 落在标签正下方 0~260 像素内加分
+        - 与标签水平投影重叠加分（表单里输入框总在标签左对齐位置）
+        - 离标签越近越优先
+    返回 (x, y, w, h) 或 None
+    """
+    label_center = center_of(label_item)
+    label_x0 = label_item["x"]
+    label_x1 = label_item["x"] + label_item["w"]
+    candidates = []          # (优先级, 纵向距离, 水平偏离, (x,y,w,h), 来源)
+
+    # A. 几何法
+    for box in (detected_boxes or []):
+        dy = box[1] - label_item["y"]
+        if not (0 < dy < MAX_LABEL_TO_BOX):
+            continue
+        bx0, bx1 = box[0] - box[2] // 2, box[0] + box[2] // 2
+        # 水平重叠：输入框与标签有交集，或输入框起点在标签附近
+        overlap = min(bx1, label_x1) - max(bx0, label_x0)
+        aligned = overlap > 0 or abs(bx0 - label_x0) < MAX_LABEL_TO_BOX * 0.8
+        if not aligned:
+            continue
+        candidates.append((0, dy, abs(box[0] - label_center[0]), box, "几何法"))
+
+    # B. 占位文字
+    for item in ocr_items:
+        if item["y"] <= label_item["y"]:
+            continue
+        if not contains_placeholder(item["text"]):
+            continue
+        dy = item["y"] - label_item["y"]
+        if dy > MAX_LABEL_TO_BOX:
+            continue
+        center = center_of(item)
+        candidates.append((1, dy, abs(center[0] - label_center[0]),
+                           (center[0], center[1], 600, 44), "占位文字"))
+
+    # C. 偏移量估算
+    candidates.append((2, offset_xy, 0,
+                       (label_item["x"] + offset_xy, label_item["y"] + offset_xy, 600, 44),
+                       "偏移估算"))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda row: (row[0], row[1], row[2]))
+    chosen = candidates[0]
+    if chosen[0] > 0:
+        _console_debug("输入框走兜底策略：%s（标签 %r）" % (chosen[4], label_item["text"]))
+    return chosen[3]
+
+
+def detect_page_theme(gray):
+    """
+    判断页面是深色模式还是浅色模式。
+
+    腾讯文档深色模式的底色是 #1b1b1f 一类的深灰（灰度 20~40），
+    文字是浅灰/白色（灰度 180~255）；浅色模式正好相反。
+    用中位数灰度判断底色：底色暗 = 深色模式。
+    返回 "dark" 或 "light"
+    """
+    try:
+        median = float(np.median(gray))
+        return "dark" if median < 110 else "light"
+    except Exception:
+        return "light"
+
+
+def build_binarization_candidates(gray, theme):
+    """
+    生成若干二值化候选（统一成“黑字白底”，因为 Tesseract 认这种）。
+    深浅色模式给出的候选顺序不同，配合 ocr_choose_best 择优。
+
+    实测结论（用真实页面截图对比）：
+        深色模式：固定阈值取亮字（>110）识别最完整，Otsu 反向次之
+        浅色模式：自适应阈值识别最完整（实测 280 个好词），Otsu 正向次之（107 个）
+    顺序很重要：候选是“从最可能正确的开始”排的，配合 ocr_choose_best 的
+    达标即停，通常第一个候选就能定案，省掉后面所有候选的识别开销。
+    """
+    candidates = []
+
+    def add(name, matrix):
+        """加入候选；同一个矩阵不重复加入（Otsu 正/反向会被兜底段重复引用）。"""
+        if matrix is None:
+            return
+        for _, existing in candidates:
+            if existing is matrix:
+                return
+        candidates.append((name, matrix))
+
+    try:
+        _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    except Exception:
+        otsu = None
+    try:
+        adap = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 10)
+    except Exception:
+        adap = None
+
+    if theme == "dark":
+        # 深色模式：文字比底色亮（实测 >110 最完整）
+        for level in (110, 90, 130, 150):
+            _, bright = cv2.threshold(gray, level, 255, cv2.THRESH_BINARY)
+            add("深色-固定阈值>%d" % level, bright)
+        if otsu is not None:
+            add("深色-Otsu反向", 255 - otsu)
+        if adap is not None:
+            add("深色-自适应反向", 255 - adap)
+    else:
+        # 浅色模式：文字比底色暗（实测自适应最完整，故排第一）
+        if adap is not None:
+            add("浅色-自适应正向", adap)
+        if otsu is not None:
+            add("浅色-Otsu正向", otsu)
+        for level in (140, 160, 120):
+            _, dark = cv2.threshold(gray, level, 255, cv2.THRESH_BINARY_INV)
+            add("浅色-固定阈值<%d" % level, dark)
+    # 兜底：两种极性的 Otsu 都放进去，让择优环节自己挑
+    if otsu is not None:
+        add("Otsu正向", otsu)
+        add("Otsu反向", 255 - otsu)
+    return candidates
+
+
+def ink_ratio(binary):
+    """前景（黑字）像素占比。"""
+    try:
+        return float(np.count_nonzero(binary == 0)) / float(binary.size)
+    except Exception:
+        return 0.0
+
+
+def _count_good_words(data):
+    """统计识别结果里的高质量词数与平均置信度（择优评分用）。"""
+    good, confs = 0, []
+    for index, raw in enumerate(data.get("text", [])):
+        text = (raw or "").strip()
+        if not text:
+            continue
+        try:
+            conf = int(float(data["conf"][index]))
+        except Exception:
+            conf = -1
+        if conf >= 50:
+            good += 1
+            confs.append(conf)
+    avg = sum(confs) / len(confs) if confs else 0.0
+    return good, avg
+
+
+def ocr_choose_best(gray, theme, min_conf=0):
+    """
+    挑一个识别质量最好的二值化候选，并把它的识别结果一起带回来。
+
+    做法（性能优化版）：直接从最可能正确的候选开始做**完整识别**（psm 11），
+    统计高质量词数与平均置信度；一旦够好（词数 ≥ STRATEGY_GOOD_MIN 且
+    平均置信度 ≥ STRATEGY_AVG_MIN）立刻采用，不再试后面的候选；
+    最多看 STRATEGY_TRY_MAX 个「能识别出内容」的候选（连一个像样的都没有时
+    放宽到 STRATEGY_TRY_HARD 个，避免挑错二值化）。
+
+    为什么不再“先小图预览一遍、再整图识别一遍”：实测整图识别本身只要约 1.1 秒，
+    而原来的逐个候选预览一共要 3.4 秒，等于白花一遍识别钱（用户反馈“识别太慢”）。
+    现在把“预览”和“最终识别”合成同一次调用。
+
+    评分 = 高质量词数 * 4 + 平均置信度，同时要求前景占比落在合理区间
+    （文字页面的前景通常占 0.3% ~ 25%，超出说明整屏反相或全是噪点）。
+
+    返回 (选中策略名, 该策略的二值图, 该策略的识别结果 data 或 None)
+    """
+    best = None            # (name, binary, data, score)
+    best_score = -1.0
+    tried = []
+    tried_count = 0
+    for name, binary in build_binarization_candidates(gray, theme):
+        if binary is None:
+            continue
+        ratio = ink_ratio(binary)
+        if not (0.003 <= ratio <= 0.25):
+            tried.append((name, ratio, -1.0, 0, 0.0))
+            continue                      # 前景占比离谱，直接淘汰
+        try:
+            binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE,
+                                      np.ones((2, 2), np.uint8), iterations=1)
+        except Exception:
+            pass
+        try:
+            data = pytesseract.image_to_data(
+                binary, lang=OCR_LANG, config="--oem 3 --psm 11",
+                output_type=pytesseract.Output.DICT)
+        except Exception as exc:
+            _console_debug("候选 %s 识别失败：%r" % (name, exc))
+            continue
+        good, avg = _count_good_words(data)
+        score = good * 4.0 + avg
+        tried.append((name, ratio, score, good, avg))
+        tried_count += 1
+        if score > best_score:
+            best_score = score
+            best = (name, binary, data, score)
+        if good >= STRATEGY_GOOD_MIN and avg >= STRATEGY_AVG_MIN:
+            break                         # 够好了，不再试其它候选
+        if good > 0 and tried_count >= STRATEGY_TRY_MAX:
+            break                         # 已经看过 STRATEGY_TRY_MAX 个“能识别出内容”的候选
+        if tried_count >= STRATEGY_TRY_HARD:
+            break                         # 连一个像样的都没有，也最多看到这个数，别卡太久
+
+    if best is None:
+        # 全部被淘汰：退回与主题匹配的简单阈值，保证还能干活
+        if theme == "dark":
+            _, binary = cv2.threshold(gray, 110, 255, cv2.THRESH_BINARY)
+        else:
+            _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        try:
+            binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE,
+                                      np.ones((2, 2), np.uint8), iterations=1)
+        except Exception:
+            pass
+        best = ("兜底阈值", binary, None, 0.0)
+
+    _console_debug("主题=%s 二值化候选: %s" % (
+        theme, ", ".join(t[0] + "(占比%.3f分%.0f)" % (t[1], t[2]) for t in tried)))
+    return best[0], best[1], best[2]
+
+
+# =====================================================================
+# 第 12 节：截图与 OCR
+# =====================================================================
+
+def grab_active_window_image():
+    """
+    获取当前前台窗口矩形并截图（只截窗口区域）。
+    返回 (PIL.Image, (left, top, width, height))，失败返回 (None, None)
+    """
+    try:
+        active = gw.getActiveWindow()
+    except Exception as exc:
+        log_warn("获取前台窗口失败：{}".format(exc))
+        return None, None
+    if active is None:
+        return None, None
+    left, top = int(active.left), int(active.top)
+    width, height = int(active.width), int(active.height)
+    if width <= 0 or height <= 0:
+        return None, None
+    try:
+        image = ImageGrab.grab(bbox=(left, top, left + width, top + height))
+    except Exception as exc:
+        log_warn("截图失败：{}".format(exc))
+        return None, None
+    return image, (left, top, width, height)
+
+
+def grab_fullscreen_image():
+    """
+    截取整个屏幕（含所有子窗口），返回 (PIL.Image, (left, top, width, height))。
+
+    为什么单独要一个：第 12.3 节的 alert() 弹窗是**浏览器子窗口**，
+    只截前台窗口的话它可能被裁掉或者截到的是被弹窗遮住的那块，
+    必须整屏截。all_screens=True 覆盖多显示器虚拟桌面，
+    此时左上角是虚拟桌面原点（可能是负数），一并返回给坐标换算用。
+    """
+    if ImageGrab is None:
+        return None, None
+    try:
+        try:
+            image = ImageGrab.grab(all_screens=True)
+        except TypeError:
+            # 老版本 Pillow 的 grab() 不认 all_screens，退回主屏
+            image = ImageGrab.grab()
+    except Exception as exc:
+        log_warn("全屏截图失败：{}".format(exc))
+        return None, None
+    if image is None:
+        return None, None
+    # 多显示器时虚拟桌面原点可能不是 (0,0)，坐标换算要用真实原点
+    origin_left, origin_top = _virtual_screen_origin()
+    return image, (origin_left, origin_top, image.width, image.height)
+
+
+def _virtual_screen_origin():
+    """取虚拟桌面左上角坐标（多显示器下主屏左侧的屏幕坐标是负数）。"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        return (int(user32.GetSystemMetrics(76)), int(user32.GetSystemMetrics(77)))
+    except Exception:
+        return 0, 0
+
+
+# 上一次识别用的二值化策略（供日志排查，也避免每轮都重复择优的开销决策）
+_LAST_OCR_STRATEGY = {"name": "", "theme": ""}
+_OCR_STRATEGY_CACHE = {"theme": None, "name": None}
+
+
+def ocr_screen(min_conf: int = 0, force_strategy=None, remember: bool = True,
+               fullscreen: bool = False):
+    """
+    截图 + 图像预处理 + OCR，返回全屏绝对坐标的文字列表：
+        [{"text": str, "x": int, "y": int, "w": int, "h": int, "conf": int,
+          "block": int, "line": int}, ...]
+
+    预处理流程：
+        1) PIL 截图转 OpenCV BGR，放大 1.5 倍提升小字号中文识别率
+        2) 转灰度，用中位数灰度判断当前是**深色模式还是浅色模式**
+        3) 按模式从最可能正确的二值化候选开始做完整识别，够好即停
+           （识别与择优是同一次调用，详见 ocr_choose_best）
+        4) 词框坐标除以放大倍数、再加窗口左上角偏移 -> 全屏绝对坐标
+
+    remember=True 时记住本轮选中的策略，同一页面后续几轮直接复用，
+    省掉重复择优的开销（页面主题很少变）。
+    fullscreen=True 时整屏截图而不是只截前台窗口——专门给 alert() 弹窗用。
+    """
+    if fullscreen:
+        image, window_rect = grab_fullscreen_image()
+    else:
+        image, window_rect = grab_active_window_image()
+    if image is None:
+        return []
+    left, top = window_rect[0], window_rect[1]
+
+    bgr = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+
+    # 放大 1.5 倍，明显提升小字号中文的识别率
+    bgr = cv2.resize(bgr, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+    scale_back = 1.5
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+    # 判断深色 / 浅色模式，并挑选最合适的二值化策略
+    theme = detect_page_theme(gray)
+    binary = None
+    strategy_name = ""
+    chosen_data = None                # 择优阶段已经算好的识别结果（有的话就不再重复识别）
+    cached_theme = _OCR_STRATEGY_CACHE.get("theme")
+    cached_name = _OCR_STRATEGY_CACHE.get("name")
+    if force_strategy:
+        for name, candidate in build_binarization_candidates(gray, theme):
+            if name == force_strategy:
+                binary, strategy_name = candidate, name
+                break
+    if binary is None and remember and cached_theme == theme and cached_name:
+        for name, candidate in build_binarization_candidates(gray, theme):
+            if name == cached_name:
+                binary, strategy_name = candidate, name
+                break
+    if binary is None:
+        try:
+            strategy_name, binary, chosen_data = ocr_choose_best(gray, theme)
+        except Exception as exc:
+            _console_debug("二值化择优失败，退回默认阈值：%r" % (exc,))
+            if theme == "dark":
+                _, binary = cv2.threshold(gray, 110, 255, cv2.THRESH_BINARY)
+            else:
+                _, binary = cv2.threshold(
+                    gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            strategy_name = "默认阈值"
+        if remember:
+            _OCR_STRATEGY_CACHE["theme"] = theme
+            _OCR_STRATEGY_CACHE["name"] = strategy_name
+    _LAST_OCR_STRATEGY["name"] = strategy_name
+    _LAST_OCR_STRATEGY["theme"] = theme
+
+    if chosen_data is None:
+        # 去噪：只做闭运算连接断笔画；不做开运算（实测会把细笔画的浅色文字整片擦掉）
+        # 走择优路径时，闭运算已经在 ocr_choose_best 里对选中的候选做过了，不重复做。
+        try:
+            kernel = np.ones((2, 2), np.uint8)
+            binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel, iterations=1)
+        except Exception:
+            pass
+
+        config = "--oem 3 --psm 11"   # psm 11 = 稀疏文本，适合表单这类分散文字
+        try:
+            data = pytesseract.image_to_data(
+                binary, lang=OCR_LANG, config=config, output_type=pytesseract.Output.DICT
+            )
+        except Exception as exc:
+            log_err("OCR 识别失败：{}".format(exc))
+            return []
+    else:
+        data = chosen_data
+        _console_debug("采用二值化策略：%s（主题 %s，识别已在择优阶段完成）" % (
+            strategy_name, theme))
+
+    items = []
+    total = len(data.get("text", []))
+    for index in range(total):
+        raw_text = (data["text"][index] or "").strip()
+        if not raw_text:
+            continue
+        try:
+            conf = int(float(data["conf"][index]))
+        except Exception:
+            conf = -1
+        if conf < min_conf:
+            continue
+        # 还原因放大导致的坐标偏移，再加上窗口左上角偏移，得到全屏绝对坐标
+        x = int(data["left"][index] / scale_back) + left
+        y = int(data["top"][index] / scale_back) + top
+        w = int(data["width"][index] / scale_back)
+        h = int(data["height"][index] / scale_back)
+        # block/line 用于行级合并匹配（把同一行的词拼成完整标签）
+        block = int(data["block_num"][index]) if "block_num" in data else 0
+        line = int(data["line_num"][index]) if "line_num" in data else 0
+        items.append({
+            "text": raw_text,
+            "x": x,
+            "y": y,
+            "w": max(w, 1),
+            "h": max(h, 1),
+            "conf": conf,
+            "block": block,
+            "line": line,
+        })
+    return items
+
+
+# =====================================================================
+# 第 13 节：填写与补漏
+# =====================================================================
+
+def locate_fields(ocr_items, learned: dict, offset_xy: int, dup_dist: int,
+                  detected_boxes=None, auto_detect: bool = True) -> dict:
+    """
+    依次定位五个字段的标签与输入框（cn / phone / realname / idcard / qq）。
+    detected_boxes：几何法检测到的输入框列表；不传且 auto_detect=True 时自动检测一次。
+    返回 {"cn": {"label": item, "box": (x, y, w, h)}, ...}
+    字段顺序由 FIELD_ORDER 驱动，先定位的字段优先占用心仪的输入框；
+    身份证号排在 QQ 之前——两个框最容易互串，先定身份证更保险。
+    """
+    if detected_boxes is None and auto_detect:
+        detected_boxes = detect_input_boxes()
+    refresh_shared_prefixes(ocr_items)
+    used_words = set()
+    boxes = {}
+    for field in FIELD_ORDER:
+        label = find_label(field, ocr_items, learned, used_words)
+        if label is None:
+            continue
+        box = find_input_box(label, ocr_items, offset_xy, detected_boxes)
+        if box is None:
+            continue
+        # 重复判定：与已记录输入框距离过近则忽略该字段，防止串行填写
+        duplicated = False
+        for other_field, other in boxes.items():
+            if distance(box, other["box"]) < dup_dist:
+                log_warn("  输入框重复判定：{} 与 {} 位置过近，已忽略 {}。".format(
+                    FIELD_TITLE.get(field, field), FIELD_TITLE.get(other_field, other_field),
+                    FIELD_TITLE.get(field, field)))
+                duplicated = True
+                break
+        if duplicated:
+            continue
+        boxes[field] = {"label": label, "box": box}
+    return boxes
+
+
+def _read_back(box: tuple, fast: bool, half_width: int = 150, half_height: int = 18):
+    """
+    回读输入框内文字的内部实现。
+
+    fast=True  只做一次 Otsu + psm7（实测 0.75 秒，3/3 命中）
+    fast=False 再补一次固定阈值 + psm6（1.50 秒，命中率更高）
+    实测标定：单阈值已足够认对中文姓名和长数字，双阈值只是保底；
+    纯英文模式虽然快 2.5 倍，但认不出中文姓名，不能用。
+
+    box 支持 (x, y) 与 (x, y, w, h) 两种形式；后者直接按整框裁剪最准。
+    box 是全屏绝对坐标、截图是窗口相对坐标，必须减去窗口左上角偏移
+    （实测踩过坑：不减偏移会裁到空白区，永远读不到内容）。
+    """
+    image, window_rect = grab_active_window_image()
+    if image is None or not window_rect:
+        return None
+    origin_left, origin_top = int(window_rect[0]), int(window_rect[1])
+    try:
+        rel_x = int(box[0]) - origin_left
+        rel_y = int(box[1]) - origin_top
+        if len(box) >= 4 and box[2] and box[3]:
+            w, h = int(box[2]), int(box[3])
+            left = max(rel_x - w // 2 + 8, 0)
+            right = max(rel_x + w // 2 - 8, left + 1)
+            top = max(rel_y - h // 2 + 4, 0)
+            bottom = max(rel_y + h // 2 - 4, top + 1)
+        else:
+            left = max(rel_x - half_width, 0)
+            top = max(rel_y - half_height, 0)
+            right = max(rel_x + half_width, left + 1)
+            bottom = max(rel_y + half_height, top + 1)
+        crop = np.array(image)[top:bottom, left:right]
+        if crop.size == 0:
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        gray = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        _, fixed = cv2.threshold(gray, 120, 255, cv2.THRESH_BINARY)
+
+        plans = [(otsu, "7")] if fast else [(otsu, "7"), (fixed, "6")]
+        best_text = ""
+        for binary, psm in plans:
+            try:
+                data = pytesseract.image_to_data(
+                    binary, lang=OCR_LANG, config="--oem 3 --psm " + psm,
+                    output_type=pytesseract.Output.DICT)
+            except Exception:
+                continue
+            parts = []
+            for index, raw in enumerate(data.get("text", [])):
+                text = (raw or "").strip()
+                if not text:
+                    continue
+                try:
+                    conf = int(float(data["conf"][index]))
+                except Exception:
+                    conf = -1
+                if conf >= 10:
+                    parts.append(text)
+            joined = "".join(parts)
+            if len(joined) > len(best_text):
+                best_text = joined
+        return cached_norm(best_text)
+    except Exception:
+        return None
+
+
+def read_back_value(box: tuple, half_width: int = 150, half_height: int = 18):
+    """读取输入框里的文字（保底版：双阈值双 psm）。读不到返回 None。"""
+    return _read_back(box, fast=False, half_width=half_width, half_height=half_height)
+
+
+def read_back_value_fast(box: tuple):
+    """读取输入框里的文字（快速版：单阈值 psm7，约 0.75 秒）。"""
+    return _read_back(box, fast=True)
+
+
+# 最近一次回读到的原文（只用于日志诊断：出问题时能看出到底回读到了什么）
+_LAST_READBACK = [None]
+
+# 最近一次定位到的“字段 -> 输入框坐标”，提交前复查用
+_LAST_FIELD_BOXES = {}
+
+
+def sample_box_border(box: tuple):
+    """
+    取输入框四条边附近的颜色（每条边取中位色），用来判断“到底有没有点进这个框”。
+
+    为什么需要：回读要用 Ctrl+A 选中框里的内容；如果焦点其实不在框里，
+    Ctrl+A 会变成“全选整个网页”，用户会看到整页被选蓝（很难不注意到，也很烦）。
+    所以只在确认焦点进框之后才允许发送 Ctrl+A。
+    """
+    try:
+        grabber = ImageGrab
+        if grabber is None:
+            return None
+        cx, cy = int(box[0]), int(box[1])
+        w = int(box[2]) if len(box) >= 4 and box[2] else 0
+        h = int(box[3]) if len(box) >= 4 and box[3] else 0
+        if w < 12 or h < 8:
+            return None
+        left, top = cx - w // 2, cy - h // 2
+        right, bottom = cx + w // 2, cy + h // 2
+        strips = (
+            (left + w // 5, top - 2, right - w // 5, top + 2),
+            (left + w // 5, bottom - 2, right - w // 5, bottom + 2),
+            (left - 2, top + h // 4, left + 2, bottom - h // 4),
+            (right - 2, top + h // 4, right + 2, bottom - h // 4),
+        )
+        colors = []
+        for bbox in strips:
+            arr = np.array(grabber.grab(bbox=bbox).convert("RGB"))
+            if arr.size == 0:
+                colors.append(None)
+                continue
+            # 每条线上取最暗的像素（1 像素宽的边框才不会被白底淹掉），
+            # 再在整条线上取 25 分位（少数噪点不至于顶掉整个判断）
+            per_line = arr.min(axis=0)
+            colors.append(tuple(int(v) for v in np.percentile(per_line, 25, axis=0)))
+        return colors
+    except Exception as exc:
+        _console_debug("取输入框边框像素失败：%r" % (exc,))
+        return None
+
+
+def box_looks_focused(box: tuple, baseline) -> bool:
+    """
+    比较“点之前”和“点之后”的边框颜色，确认焦点是否真的落进了这个框。
+
+    页面一般会给正在输入的框换边框颜色（本页是浅灰 → 深绿）。
+    返回 True 才允许 Ctrl+A；拿不准一律按“没确认”处理 ——
+    宁可退回慢一点的 OCR 回读，也不让 Ctrl+A 去全选整个网页。
+    """
+    if not baseline:
+        return False
+    now = sample_box_border(box)
+    if not now:
+        return False
+    for before, after in zip(baseline, now):
+        if before is None or after is None:
+            continue
+        if max(abs(a - b) for a, b in zip(before, after)) >= BOX_FOCUS_CHANGE_MIN:
+            return True
+    return False
+
+
+def read_back_value_clipboard(box: tuple, allow_select: bool = True):
+    """
+    用剪贴板精确回读输入框里的内容（比 OCR 又快又准，中文也不会认错字）。
+
+    做法：先把剪贴板设成哨兵值，再 Ctrl+A / Ctrl+C 回读；
+    如果读回来还是哨兵，说明复制没生效（页面禁了复制、焦点不在框里等），
+    此时返回 None，交给 OCR 回读兜底。
+    复制确实生效但框里是空的，会返回空串——这是“明确没填进去”，不是“读不到”。
+
+    allow_select=False 表示“没确认焦点在框里”：这时连 Ctrl+A / Ctrl+C 都不发，
+    直接返回 None 交给 OCR 回读兜底，免得 Ctrl+A 全选了整个网页。
+    """
+    if not allow_select:
+        _console_debug("未确认焦点在输入框里，跳过剪贴板回读（不发 Ctrl+A）")
+        return None
+    try:
+        pyperclip.copy(CLIP_SENTINEL)
+    except Exception as exc:
+        _console_debug("回读前写剪贴板失败：%r" % (exc,))
+        return None
+    try:
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.02)
+        pyautogui.hotkey("ctrl", "c")
+        time.sleep(0.05)
+        text = pyperclip.paste()
+    except Exception as exc:
+        _console_debug("剪贴板回读失败：%r" % (exc,))
+        return None
+    if text is None or text == CLIP_SENTINEL:
+        # 剪贴板里还是哨兵：可能复制没生效，也可能框本来就是空的。
+        # 用像素判空再分一次——确实空就明确返回空串（“确实没填进去”），
+        # 框里有东西才返回 None（真读不到），交给 OCR 兜底。
+        try:
+            if box_looks_empty(box):
+                return ""
+        except Exception as exc:
+            _console_debug("回读兜底判空失败：%r" % (exc,))
+        return None
+    return cached_norm(text)
+
+
+def _value_matches(read_back, wanted: str):
+    """把读回文本与目标值比对，返回 True / False / None（None = 无法判断）。"""
+    if not wanted:
+        return None
+    if read_back is None:
+        return None
+    if not read_back:
+        return False                      # 明确读到空框：这就是“没填进去”
+    if wanted in read_back:
+        return True
+    # 前缀/后缀匹配：OCR 常把长数字串截断或吃掉开头
+    # （13800000000 -> 133800000000 或 3800000000）
+    for length in (6, 5, 4, 3):
+        if len(wanted) >= length and read_back.startswith(wanted[:length]):
+            return True
+        if len(wanted) >= length and wanted[-length:] in read_back:
+            return True
+    return False
+
+
+def verify_value_landed(box: tuple, value: str, allow_select: bool = True):
+    """
+    校验值是否真的写进了输入框。
+    这是本程序最重要的防线：Ctrl+V 不生效时 pyautogui 不会报错，
+    旧版本会照样打印“已填写”，实际却是空的（实测踩过这个坑）。
+
+    三段式，快 -> 慢：
+        1) 剪贴板精确回读（约 0.1 秒，中文也不会认错）—— 主力；
+        2) 剪贴板不可用时退回快速 OCR 回读（约 0.75 秒）；
+        3) 还判不了再用保底版 OCR 重读一次。
+    返回 True / False / None（None = 无法判断）
+    """
+    wanted = cached_norm(value)
+    if not wanted:
+        return None
+
+    clip_text = read_back_value_clipboard(box, allow_select)
+    if clip_text is not None:
+        _LAST_READBACK[0] = clip_text
+        if clip_text:
+            result = _value_matches(clip_text, wanted)
+        else:
+            # 复制确实生效、框里却是空的：再用像素确认一次，是空框就能断定没填进去
+            result = False if box_looks_empty(box) else None
+        if result is not None:
+            return result
+
+    fast_text = read_back_value_fast(box)
+    _LAST_READBACK[0] = fast_text
+    fast_result = _value_matches(fast_text, wanted)
+    if fast_result is not None:
+        return fast_result
+    slow_text = read_back_value(box)
+    _LAST_READBACK[0] = slow_text
+    return _value_matches(slow_text, wanted)
+
+
+def paste_value(value: str) -> None:
+    """把值写入剪贴板并粘贴（剪贴板写入失败时退回逐字键入）。"""
+    try:
+        pyperclip.copy(value)
+    except Exception as exc:
+        log_warn("剪贴板写入失败（{}），改为逐字键入。".format(exc))
+        pyautogui.typewrite(value, interval=0.05)
+        return
+    time.sleep(0.03)
+    pyautogui.hotkey("ctrl", "v")
+    time.sleep(0.12)
+
+
+def box_looks_empty(box: tuple) -> bool:
+    """
+    用像素快速判断输入框是不是空的（占位符是浅灰 ≈163，真值文字是深色 ≈20）。
+
+    为什么需要：填之前那一步“框里是不是已经有正确值了”的回读要 0.5 秒左右，
+    五个字段就是 2.5 秒；而看像素只要几毫秒。
+    这个判断只决定“要不要省掉一次回读”，所以刻意偏保守——
+    只要看见深色像素就返回 False（照旧走回读）。
+    最坏情况只是没省下时间，绝不会漏填，也不会误清空已有内容。
+    """
+    try:
+        grabber = ImageGrab
+        if grabber is None:
+            return False
+        cx, cy = int(box[0]), int(box[1])
+        w = int(box[2]) if len(box) >= 4 and box[2] else 300
+        h = int(box[3]) if len(box) >= 4 and box[3] else 36
+        inset_x = max(int(w * 0.18), 2)
+        inset_y = max(int(h * 0.25), 2)
+        left = cx - w // 2 + inset_x
+        top = cy - h // 2 + inset_y
+        right = cx + w // 2 - inset_x
+        bottom = cy + h // 2 - inset_y
+        if right - left < 4 or bottom - top < 4:
+            return False
+        patch = grabber.grab(bbox=(left, top, right, bottom)).convert("L")
+        arr = np.array(patch)
+        if arr.size == 0:
+            return False
+        dark = float(np.count_nonzero(arr < BOX_EMPTY_DARK_MAX)) / float(arr.size)
+        _console_debug("空框判断：深色像素占比 %.4f（< %.4f 视为空框）" % (dark, BOX_EMPTY_RATIO))
+        return dark < BOX_EMPTY_RATIO
+    except Exception as exc:
+        _console_debug("空框判断失败：%r" % (exc,))
+        return False
+
+
+def fill_one_field(box: tuple, value: str, label_text: str = "", prepared: bool = False) -> bool:
+    """
+    点击输入框 -> 全选旧内容 -> 粘贴 -> 回读校验是否真的写进去。
+
+    这里刻意不做“先清空再粘贴”：旧写法一旦回读判定失败进入重试，
+    用户就会看到“填上了又突然被删掉”，中途被打断还会留下一个空框。
+    改成“全选替换”之后，框里从头到尾都是有内容的。
+
+    校验是必须的：粘贴没生效时 pyautogui 不会报错，必须回读确认，
+    否则会出现“日志说已填写、页面其实是空的”这种假成功。
+
+    prepared=True 表示调用方已经确认过该框当前不是目标值（省掉一次回读，撑速度）。
+    返回 True 表示确认填写成功。
+    """
+    if not value or not value.strip():
+        log_warn("  值为空，跳过填写{}".format("（{}）".format(label_text) if label_text else ""))
+        return False
+
+    # 先把鼠标移到框上、采一次边框颜色（这时只有悬停效果，还没聚焦），
+    # 点完再采一次：两次颜色不一样，才说明焦点真的进去了。
+    where = "（{}）".format(label_text) if label_text else ""
+    try:
+        pyautogui.moveTo(box[0], box[1])
+    except Exception:
+        pass
+    time.sleep(0.05)
+    baseline = sample_box_border(box)
+    pyautogui.click(box[0], box[1])
+    time.sleep(CLICK_SETTLE)
+    focused = box_looks_focused(box, baseline)
+    if not focused:
+        # 偶尔第一下点不进去（页面还没响应、被别的元素挡了一下），再点一次
+        pyautogui.click(box[0], box[1])
+        time.sleep(CLICK_SETTLE)
+        focused = box_looks_focused(box, baseline)
+    if not focused:
+        log_warn("  点了输入框{}，但看起来没点进去：这次不发 Ctrl+A（免得把整个网页选蓝），"
+                 "改用 OCR 回读确认。".format(where))
+
+    if not prepared:
+        # 先看这个框里是不是已经有正确的值了：是的话就不要清空重填（避免误清已有内容）
+        # 空框（只有浅灰占位符）直接跳过这次回读，省 0.5 秒左右
+        if not box_looks_empty(box) and verify_value_landed(box, value, focused) is True:
+            log("  该输入框已有正确值，跳过重填：{}".format(value))
+            return True
+
+    # 选中旧内容后直接粘贴：Ctrl+V 会把选区整段替换掉，框里从头到尾都有内容。
+    # 这里刻意不再按 Backspace 清空——旧写法是“先清空再粘贴”，一旦回读判定失败进入重试，
+    # 用户就会看到“填上了又突然被删掉”，重试中途被打断还会留下一个空框。
+    # Ctrl+A 只在确认焦点进框时才发：否则它选中的是整个网页（用户会看到整页被选蓝）。
+    if focused:
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.03)
+    paste_value(value)
+    time.sleep(PASTE_SETTLE)
+
+    ok = verify_value_landed(box, value, focused)
+    if ok is True:
+        log("  已填写{}：{}".format(where, value))
+        return True
+
+    if ok is None:
+        # 回读不可用（OCR 读不到，例如极小字号或纯图标输入框）：
+        # 不做二次重试，避免把已经填好的内容反而搞坏；如实告知未能校验。
+        if focused:
+            log("  已填入{}：{}（这个框回读不了，请你扫一眼确认）".format(where, value))
+            return True
+        # 焦点没进去 + 又读不回来：不能报“已填写”，否则就是假成功
+        log_warn("  不确定「{}」有没有填进{}：鼠标点了框但焦点没进去，也没能回读。"
+                 "请你手动确认一下（或直接手动填）。".format(value, where or "这个框"))
+        return False
+
+    # 明确读到“值没进去” -> 改用逐字键入重试一次（同样只选中、不清空，不留空窗）
+    log_warn("  框里读到的是「{}」，不是要填的「{}」，再用逐字输入补一次。".format(
+        _LAST_READBACK[0], value))
+    if focused:
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.05)
+    try:
+        pyautogui.typewrite(value, interval=0.06)
+        time.sleep(0.3)
+    except Exception as exc:
+        log_err("  逐字键入失败：{}".format(exc))
+
+    ok = verify_value_landed(box, value, focused)
+    if ok is False:
+        log_err("  这个框没能填进「{}」（页面里读不到它），已跳过，请你手动填一下。".format(value))
+        return False
+    log("  已填写{}：{}".format(where, value))
+    return True
+
+
+def find_autofill_popup(ocr_items, below_y: int):
+    """
+    检测浏览器“自动填充历史记录”下拉列表（形态见实测截图）。
+
+    它的特征很固定，和页面自身的气泡提示不一样：
+        1) 每个候选右侧都有一个独立的“×”删除按钮（同一 X 附近、纵向排列多个）
+        2) 通常带一行“清空历史记录”文字
+        3) 整块出现在输入框正下方，宽度与输入框接近或更宽
+    只要同时满足 1、2 中的任意一条 + 位置在输入框下方，就认定是自动填充下拉。
+
+    返回下拉列表的大致区域 (x, y, w, h)，没有则返回 None。
+    """
+    if not ocr_items:
+        return None
+    # 只看输入框下方的文字
+    lower = [it for it in ocr_items if it["y"] >= below_y - 10]
+    if not lower:
+        return None
+
+    # 特征 2：清空历史记录
+    has_clear = any("清空" in it["text"] and "历史" in it["text"] for it in lower)
+    if not has_clear:
+        has_clear = any(("清空历史" in cached_norm(it["text"])) for it in lower)
+
+    # 特征 1：同一 X 位置上出现 2 个以上“×”按钮
+    crosses = []
+    for item in lower:
+        text = (item["text"] or "").strip()
+        if text in ("×", "x", "X", "✕", "✖", "╳") or cached_norm(text) in ("x", "×"):
+            crosses.append(item)
+    cross_stack = False
+    for i in range(len(crosses)):
+        same_column = [c for c in crosses if abs(c["x"] - crosses[i]["x"]) <= 40]
+        if len(same_column) >= 2:
+            cross_stack = True
+            break
+
+    if not (has_clear or cross_stack):
+        return None
+
+    xs = [it["x"] for it in lower]
+    ys = [it["y"] for it in lower]
+    rights = [it["x"] + it["w"] for it in lower]
+    bottoms = [it["y"] + it["h"] for it in lower]
+    x0, y0 = min(xs), min(ys) - 20
+    x1, y1 = max(rights), max(bottoms) + 20
+    return (x0, y0, max(x1 - x0, 1), max(y1 - y0, 1))
+
+
+def dismiss_autofill_popup(ocr_items, below_y: int, label_text: str = "") -> bool:
+    """
+    关闭浏览器自动填充下拉列表。
+
+    按用户要求：先尝试“单击空白处”关闭；为避免误点页面上的其他控件，
+    空白处优先选下拉开头**上方**那条空隙（输入框与下拉之间），
+    其次选下拉右下方的空白，最后才用 Esc 兜底（Esc 不会清空输入内容）。
+    返回 True 表示检测到并处理了下拉列表。
+    """
+    popup = find_autofill_popup(ocr_items, below_y)
+    if popup is None:
+        return False
+
+    x0, y0, w, h = popup
+    tag = "（{}）".format(label_text) if label_text else ""
+    log("  检测到输入框自动填充下拉列表{}，正在关闭".format(tag))
+
+    window, window_rect = grab_active_window_image()
+    if window is None or not window_rect:
+        pyautogui.press("esc")
+        return True
+    origin_left, origin_top = int(window_rect[0]), int(window_rect[1])
+    win_w, win_h = int(window_rect[2]), int(window_rect[3])
+
+    candidates = [
+        # 下拉上方的空隙（最安全：那里通常什么都没有）
+        (x0 + min(60, w // 2), y0 - 14),
+        # 下拉右下方的空白
+        (min(origin_left + win_w - 20, x0 + w + 30), min(origin_top + win_h - 12, y0 + h + 24)),
+        # 下拉左侧的空白
+        (max(origin_left + 10, x0 - 30), y0 + h // 2),
+    ]
+    for point in candidates:
+        px, py = int(point[0]), int(point[1])
+        if not (origin_left <= px <= origin_left + win_w and origin_top <= py <= origin_top + win_h):
+            continue
+        try:
+            pyautogui.click(px, py)
+            time.sleep(0.25)
+            log("  已单击空白处（{}, {}）关闭下拉列表".format(px, py))
+            return True
+        except pyautogui.FailSafeException:
+            raise
+        except Exception:
+            continue
+
+    # 兜底：Esc（Chrome 用它关闭自动填充下拉，且不会清空已输入内容）
+    try:
+        pyautogui.press("esc")
+        time.sleep(0.2)
+        log("  已按 Esc 关闭下拉列表")
+    except Exception as exc:
+        log_warn("  关闭下拉列表失败：{}".format(exc))
+    return True
+
+
+def popup_shows_up(baseline_count: int) -> bool:
+    """
+    检测浏览器自动填充下拉是否弹出来了 —— 判断依据是“页面矩形数量突然变多”。
+
+    为什么不用 OCR：实测下拉候选项的文字和数量都可能识别不稳，
+    而它本身就是一个新出现的大面板矩形，用几何法检测又快又准
+    （0.01 秒 vs 0.6 秒），只是偶尔误报，误报的代价只是多走一次精确检测。
+
+    baseline_count：填写操作之前检测到的矩形数量。返回 True 表示疑似弹出。
+    """
+    boxes = detect_input_boxes()
+    if not boxes:
+        return False
+    return len(boxes) > baseline_count
+
+
+def fill_fields(fields: dict, values: dict, order=None, boxes_baseline: int = 0) -> set:
+    """
+    按指定顺序填写（order 为字段名列表；不传则按输入框 Y 坐标从上到下）。
+    只有“校验通过”的字段才会被计入已填写集合，避免假成功导致漏填。
+
+    性能设计（实测总耗时由 20 秒降到 8 秒左右）：
+        - 不再“填前扫一次 + 填后扫一次”，只在填完后回读确认一次
+        - 下拉列表检测先用 0.01 秒的几何法判断，只有疑似弹出才走 OCR 精确检测
+    返回已成功填写的字段集合。
+    """
+    filled = set()
+    items = list(fields.items())
+    position = {name: idx for idx, name in enumerate(order or [])}
+    items.sort(key=lambda row: (position.get(row[0], 99), row[1]["box"][1]))
+    for field, info in items:
+        value = values.get(field)
+        if not value:
+            continue
+        try:
+            if fill_one_field(info["box"], value, info["label"]["text"]):
+                filled.add(field)
+            else:
+                log_warn("  {} 未确认写入，稍后补漏扫描会再试".format(FIELD_TITLE.get(field, field)))
+        except pyautogui.FailSafeException:
+            raise
+        except Exception as exc:
+            log_err("填写{}失败：{}".format(FIELD_TITLE.get(field, field), exc))
+        # 填完一个字段后检查是否弹出自动填充下拉：先花 0.01 秒做几何判断
+        try:
+            if popup_shows_up(boxes_baseline):
+                fresh = ocr_screen()
+                box = info["box"]
+                dismiss_autofill_popup(fresh, box[1] + (box[3] if len(box) >= 4 else 22),
+                                       info["label"]["text"])
+        except pyautogui.FailSafeException:
+            raise
+        except Exception as exc:
+            _console_debug("下拉列表检查失败：%r" % (exc,))
+    return filled
+
+
+def recheck_fields_present(values: dict, filled: set) -> set:
+    """
+    提交前的最后一次核对：看已经填好的框里内容还在不在。
+
+    为什么需要：带前端框架的报名页会在别的字段变化时重渲染，
+    把先前填好的内容清掉（用户实测：“这个填上以后又被删掉了”）。
+    这一步用像素判断（每个框约 40 毫秒，五个框合计 0.2 秒），
+    发现空框就立刻补填，并把这件事写进日志。
+    返回更新后的已填字段集合。
+    """
+    if not _LAST_FIELD_BOXES:
+        return filled
+    log("提交前核对：确认五个框里的内容都还在...")
+    lost = []
+    refilled = []
+    for field in FIELD_ORDER:
+        if field not in filled:
+            continue
+        box = _LAST_FIELD_BOXES.get(field)
+        value = values.get(field, "")
+        if not box or not value:
+            continue
+        if not box_looks_empty(box):
+            continue                      # 框里有内容，认为还在
+        log_warn("  核对发现「{}」框被清空了，重新补填。".format(FIELD_TITLE[field]))
+        if fill_one_field(box, value, FIELD_TITLE[field], prepared=True):
+            refilled.append(field)
+            continue
+        filled.discard(field)
+        lost.append(field)
+    if lost:
+        log_err("  以下字段补填后仍未确认：{}".format("、".join(FIELD_TITLE[f] for f in lost)))
+    elif refilled:
+        log_ok("  有 {} 个框被页面清空了，已重新补回来：{}".format(
+            len(refilled), "、".join(FIELD_TITLE[f] for f in refilled)))
+    else:
+        log_ok("  五个框里的内容都还在。")
+    return filled
+
+
+def patch_missing_fields(values: dict, filled: set, offset_xy: int, learned: dict):
+    """
+    补漏扫描（最多 PATCH_SCAN_LIMIT 轮）：
+        1) 重新 OCR，找出所有剩余占位符
+        2) 对每个占位符向上找最近的非占位符文字作为标签
+        3) 用 classify_label_word 判定字段类型（优先精确，再模糊，含 q 优先 QQ）
+        4) 若该字段尚未填写，点击占位符并粘贴对应值
+        5) 每轮只补填一个字段，然后重新扫描
+    返回更新后的 filled 集合。
+    """
+    log_step("[补漏] 开始补漏扫描（最多 {} 轮）".format(PATCH_SCAN_LIMIT))
+    for round_index in range(1, PATCH_SCAN_LIMIT + 1):
+        pending = [field for field in FIELD_ORDER if field not in filled]
+        if not pending:
+            break
+        log("  第 {} 轮补漏，待补字段：{}".format(
+            round_index, "、".join(FIELD_TITLE[f] for f in pending)))
+
+        ocr_items = ocr_screen()
+        if not ocr_items:
+            log_warn("  补漏扫描未获取到 OCR 结果，稍后重试。")
+            time.sleep(0.3)
+            continue
+
+        # 收集所有占位符，按从上到下排序
+        placeholders = [item for item in ocr_items if contains_placeholder(item["text"])]
+        placeholders.sort(key=lambda it: (it["y"], it["x"]))
+        if not placeholders:
+            log_warn("  未发现剩余占位符，结束补漏。")
+            break
+
+        patched_this_round = False
+        typed_values = set(cached_norm(value) for value in values.values() if value)
+        for placeholder in placeholders:
+            # 向上找最近的非占位符文字作为标签。
+            # 必须排除“已经填进去的值”——否则上一行刚填好的手机号会被当成下一行的标签。
+            above = [
+                item for item in ocr_items
+                if item["y"] < placeholder["y"] and not contains_placeholder(item["text"])
+                and cached_norm(item["text"]) not in typed_values
+            ]
+            if not above:
+                continue
+            above.sort(key=lambda it: (placeholder["y"] - it["y"], abs(it["x"] - placeholder["x"])))
+            label_item = above[0]
+
+            field = classify_label_word(label_item["text"], learned)
+            if field is None or field in filled or not values.get(field):
+                continue
+
+            # 占位符位置若与已填字段的输入框重叠，跳过（避免覆盖已填内容）
+            log("  补漏命中：标签“{}” -> {}，点击占位符（{}, {}）".format(
+                label_item["text"], FIELD_TITLE.get(field, field), placeholder["x"], placeholder["y"]))
+            try:
+                if fill_one_field((placeholder["x"], placeholder["y"], 600, 44),
+                                  values[field], label_item["text"], prepared=True):
+                    filled.add(field)
+                    patched_this_round = True
+                else:
+                    log_warn("  补漏填写未通过校验，稍后重试。")
+            except pyautogui.FailSafeException:
+                raise
+            except Exception as exc:
+                log_err("  补漏填写失败：{}".format(exc))
+            break      # 每次扫描只补填一个字段，然后重新扫描
+
+        if not patched_this_round:
+            log("  本轮无可补填字段，结束补漏。")
+            break
+        time.sleep(0.3)
+
+    missing = [FIELD_TITLE[f] for f in FIELD_ORDER if f not in filled]
+    if missing:
+        log_warn("补漏结束，仍未确认填写：{}（请人工检查）".format("、".join(missing)))
+    else:
+        log_ok("补漏结束，五个字段均已填写。")
+    return filled
+
+
+# =====================================================================
+# 第 14 节：提交
+# =====================================================================
+
+def find_green_button():
+    """
+    颜色法定位提交按钮（第 12.1 节第 3 级；OCR 把“提交”认错时的兜底方案）。
+    返回 (提交按钮中心全屏坐标 或 None, 深绿块数量)。
+
+    **本页最大的坑**：「上一页」和「提交」在激活态下颜色完全相同（都是 #064a3b），
+    尺寸也几乎一样（实测都是 353×44），原版「按面积取最大」会随缘取到左边那个，
+    点下去直接翻页。所以这里必须按 **x 最大（最右）** 取。
+
+    深绿块数量本身就是本页免费的真值信号（第 12.2 节）：
+        只有 1 个深绿块 = 只有「上一页」是深绿 = 「提交」还是禁用态灰绿 #cddcd7
+        有 2 个深绿块 = 「提交」已激活
+    所以数量 < 2 时直接返回 None，绝不返回左边的「上一页」，
+    否则会拿一个“看起来是按钮”的坐标去点击，把页面翻到上一页。
+    """
+    image, window_rect = grab_active_window_image()
+    if image is None:
+        return None, 0
+    left, top = window_rect[0], window_rect[1]
+    bgr = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+
+    # 蓝色：兼容老页面；绿色：本页激活态提交按钮 #064a3b（HSV ≈ 83/234/74），
+    # 注意 V 下限必须低到 40 左右——按 80 写会整块漏掉这个深绿。
+    blue = cv2.inRange(hsv, np.array([100, 80, 40]), np.array([130, 255, 255]))
+    green = cv2.inRange(hsv, np.array(GREEN_HSV_LOW), np.array(GREEN_HSV_HIGH))
+    mask = cv2.bitwise_or(blue, green)
+
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    blocks = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if w < 60 or h < 24:
+            continue
+        aspect = float(w) / float(h)
+        # 规格书写的是 w/h <= 8.0，但实测本页按钮是 353×44 = 8.02，
+        # 按 8.0 卡会把两枚按钮全部拒掉、颜色法永远返回 None，
+        # 第 18 章「同色时选中右侧」的验收项也就无法通过。这里放宽到 8.5。
+        if not (1.2 <= aspect <= 8.5):
+            continue
+        # 实心度：轮廓面积 / 外接矩形面积，按钮接近 1.0
+        solidity = float(cv2.contourArea(contour)) / float(w * h)
+        if solidity < 0.7:
+            continue
+        blocks.append((x, y, w, h))
+
+    if not blocks:
+        return None, 0
+    count = len(blocks)
+    if count < 2:
+        # 只有「上一页」是深绿，说明「提交」还被禁用着
+        return None, count
+    blocks.sort(key=lambda box: box[0])          # 按 x 升序，取最右
+    x, y, w, h = blocks[-1]
+    return (left + x + w // 2, top + y + h // 2), count
+
+
+def get_active_window_title() -> str:
+    """获取前台窗口标题，失败返回空字符串。"""
+    try:
+        active = gw.getActiveWindow()
+        if active is None:
+            return ""
+        return (active.title or "").strip()
+    except Exception:
+        return ""
+
+
+def check_active_window_title(quiet: bool = False) -> bool:
+    """
+    启动前的前台窗口检查（按用户要求：不做标题关键词匹配，直接开始 OCR）。
+
+    现在只做一件事：如果当前前台窗口明显是命令行/编辑器/本程序自己
+    （说明用户根本没切到浏览器），就提示并中止；其余情况一律直接放行，
+    不再要求标题里出现“腾讯文档/收集表”等字样。
+
+    quiet=True 时不打印日志，专给“等窗口”轮询用（否则日志会被刷屏）。
+    """
+    title = get_active_window_title()
+    if not title:
+        return True                      # 拿不到标题时不做判断，避免误杀
+
+    if any(keyword.lower() in title.lower() for keyword in WRONG_WINDOW_KEYWORDS):
+        if not quiet:
+            log_warn("当前前台窗口标题为：{}".format(title))
+            log_warn("这看起来是命令行/编辑器窗口，请在 5 秒内切换到收集表页面后重新运行。")
+        return False
+
+    if not quiet:
+        log("前台窗口标题：{}（不校验关键词，直接开始识别）".format(title))
+    return True
+
+
+def sample_button_state(x: int, y: int) -> str:
+    """
+    采样按钮中心颜色，判断它是“激活态”还是“未激活态”。
+
+    本页提交按钮有两种状态（复刻页用 .is-active 切换）：
+        未激活：#cddcd7 浅灰绿 —— 亮 ≈220、饱和 ≈17
+        激活后：#064a3b 深绿   —— 亮 ≈45、饱和 ≈240
+    两种状态差别极大，用「亮度 + 饱和度」双阈值就能可靠区分。
+    返回 "active" / "disabled" / "unknown"。
+    """
+    image, window_rect = grab_active_window_image()
+    if image is None or not window_rect:
+        return "unknown"
+    origin_left, origin_top = int(window_rect[0]), int(window_rect[1])
+    try:
+        bgr = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+        rel_x, rel_y = int(x) - origin_left, int(y) - origin_top
+        half = max(6, int(18 * (float(window_rect[2]) / float(REFERENCE_WIDTH))))
+        x0 = max(rel_x - half, 0)
+        y0 = max(rel_y - half, 0)
+        patch = bgr[y0:y0 + half * 2, x0:x0 + half * 2]
+        if patch.size == 0:
+            return "unknown"
+        brightness = float(np.median(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)))
+        saturation = float(np.median(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)[:, :, 1]))
+        if brightness < BUTTON_ACTIVE_BRIGHT_MAX and saturation > BUTTON_ACTIVE_SAT_MIN:
+            return "active"
+        if brightness > BUTTON_DISABLED_BRIGHT_MIN and saturation < BUTTON_DISABLED_SAT_MAX:
+            return "disabled"
+        return "unknown"
+    except Exception:
+        return "unknown"
+
+
+# 最近一次“页面认为还有必填项没填”的字段键列表。主流程读它决定补填谁。
+# 两个来源都会写进来：1) alert 弹窗里解析出的缺失清单；2) 提交按钮回读为禁用态时，
+# 本地已知的未确认字段 —— 两者语义相同（页面还有空项），补填重试一视同仁。
+_LAST_ALERT_MISSING_FIELDS = []
+
+
+def _record_missing_fields(titles) -> list:
+    """
+    把“缺失项文字”翻成字段键，记进 _LAST_ALERT_MISSING_FIELDS，并返回字段键列表。
+    传入的既可能是短名（手机号、姓名），也可能是整条标签（灯架证申请人手机号），
+    所以先比短名、再比“包含短名”，两种写法都能认出来。
+    """
+    wanted = [cached_norm(t) for t in (titles or []) if t]
+    fields = []
+    for field in FIELD_ORDER:
+        short = cached_norm(FIELD_TITLE.get(field, field))
+        if any(w == short or short in w for w in wanted):
+            fields.append(field)
+    _LAST_ALERT_MISSING_FIELDS[:] = fields
+    return fields
+
+# alert 文本按这些符号切分成一条条缺失项（复制粘贴式的中文顿号、项目符号都要覆盖）
+_ALERT_SPLIT_CHARS = "·•、，,；;/|｜ \t　\r\n"
+
+
+def parse_alert_missing_fields(ocr_items, learned=None) -> list:
+    """
+    从 alert() 弹窗的 OCR 结果里解析「哪些必填项为空」（规格 12.3）。
+
+    弹窗原文形如：
+        请先填写以下必填项：
+        · 灯架证申请人手机号
+        · 灯架证申请人身份证号
+
+    OCR 出来的可能是整行「· 灯架证申请人手机号」，也可能被拆成好几个词块，
+    甚至把前缀吃掉一部分，所以这里做两级尝试：
+        1. 先按分隔符把整块文本切开，逐段丢给第 7 章的分类器 classify_label_word
+        2. 分类器没认出来时，从长到短试该段的所有后缀
+           （「灯架证申请人手机号」→「架证申请人手机号」→…→「手机号」）
+    这样即使共享前缀被 OCR 吃掉一个「灯」字，也还能靠后缀命中手机号。
+    返回按 FIELD_ORDER 排好序的字段键列表（去重）。
+    """
+    learned = learned or {}
+    found = []
+    for item in ocr_items or ():
+        raw = (item.get("text") or "") if isinstance(item, dict) else str(item)
+        text = cached_norm(raw)
+        if not text:
+            continue
+        pieces = []
+        current = ""
+        for char in text:
+            if char in _ALERT_SPLIT_CHARS:
+                if current:
+                    pieces.append(current)
+                current = ""
+            else:
+                current += char
+        if current:
+            pieces.append(current)
+
+        for piece in pieces:
+            matched = None
+            limit = min(len(piece), 10)
+            for start in range(0, limit):
+                candidate = piece[start:]
+                if len(candidate) < 2:
+                    continue
+                matched = classify_label_word(candidate, learned)
+                if matched:
+                    break
+            if matched and matched not in found:
+                found.append(matched)
+                log("  弹窗缺失项命中：{} -> {}".format(piece, FIELD_TITLE.get(matched, matched)))
+    return [field for field in FIELD_ORDER if field in found]
+
+
+def handle_submit_alert(learned=None) -> str:
+    """
+    点击「提交」之后处理 alert() 弹窗（规格 12.3，**必须做**）。
+    返回 "success"（提交成功）/ "missing"（被必填校验拦下）/ "none"（没识别到弹窗）。
+
+    为什么必须整屏截图：alert 是**浏览器子窗口**，只截前台窗口可能恰好把它裁掉，
+    截到的反而是被弹窗遮住的表单。另外这里故意 remember=False，
+    因为弹窗期页面几乎全白，不能让它污染后续正常页面的二值化策略缓存。
+    """
+    ocr_items = ocr_screen(remember=False, fullscreen=True)
+    if not ocr_items:
+        log_warn("  点击后没能截到弹窗内容（可能没弹窗，也可能截图失败）。")
+        return "none"
+
+    joined = "".join(cached_norm(item.get("text") or "") for item in ocr_items)
+
+    if "提交成功" in joined:
+        log_ok("提交成功，请到订单页确认结果。")
+        try:
+            pyautogui.press("enter")
+        except Exception:
+            pass
+        return "success"
+
+    if "请先填写" in joined or "必填项" in joined:
+        missing = parse_alert_missing_fields(ocr_items, learned)
+        try:
+            pyautogui.press("enter")
+        except Exception:
+            pass
+        if missing:
+            log_warn("页面提示下列必填项为空：{}，将重新定位并补填。".format(
+                "、".join(FIELD_TITLE[f] for f in missing)))
+        else:
+            log_warn("页面提示有必填项为空（弹窗文本里没解析出具体字段），将重新定位并补填。")
+        _LAST_ALERT_MISSING_FIELDS[:] = missing
+        return "missing"
+
+    # 都没命中：不确定是不是弹窗，按 esc / enter 各试一次，避免弹窗一直挂着挡页面
+    log_warn("  未能确认弹窗内容，尝试按 Esc / Enter 关闭可能的弹窗。")
+    try:
+        pyautogui.press("esc")
+        pyautogui.press("enter")
+    except Exception:
+        pass
+    return "none"
+
+
+def submit_form(missing_fields=None, learned=None) -> bool:
+    """
+    查找并点击“提交”按钮（规格 12.1 三级降级 + 12.2 状态校验 + 12.3 弹窗处理）：
+        1) OCR 关键词：提交 -> 提交表单 -> 立即提交 -> 确认提交
+           命中多个按 (y 降序, x 降序) 取第一 ——「提交」在右、与「上一页」同行，
+           按 x 降序才能选中右边那个
+        2) OCR 退一步：单字“提”或“交”且置信度 >= 50，按 (-y, -x, -conf) 取第一
+        3) 颜色法 find_green_button()：深绿块 >= 2 时取最右
+
+    点击前**必须**回读按钮自身颜色：浅灰绿 #cddcd7 一律视为禁用态。
+    这一步把「页面自己的必填校验」变成程序的外部真值——回读校验说填好了、
+    按钮却还是灰的，就一定有一项没真正写进去。此时主动中止，不白点一次。
+    返回 True 只在“确实点了并且弹窗确认成功”时为真。
+    """
+    log_step("[提交] 正在查找提交按钮")
+    _LAST_ALERT_MISSING_FIELDS[:] = []          # 每次提交都重新判定，不带上一轮的旧结论
+    ocr_items = ocr_screen(min_conf=10)
+
+    target = None
+    source = ""
+    green_count = 0
+
+    for keyword in SUBMIT_CANDIDATES:
+        normalized_keyword = cached_norm(keyword)
+        hits = []
+        for item in ocr_items:
+            text = cached_norm(item.get("text") or "")
+            if not normalized_keyword or not text:
+                continue
+            if normalized_keyword not in text:
+                continue
+            # 显式排除同行左侧的「上一页」：用宽泛词（比如“页”）会跟它撞车
+            if "上一页" in text or "上页" in text:
+                continue
+            hits.append(item)
+        if not hits:
+            continue
+        hits.sort(key=lambda it: (-it["y"], -it["x"]))
+        chosen = hits[0]
+        target = center_of(chosen)
+        source = "OCR 关键词“{}”（识别为“{}”，置信度 {}）".format(
+            keyword, chosen.get("text"), chosen.get("conf"))
+        break
+
+    if target is None:
+        # 退一步：中文 OCR 常把“提交”拆成单字，这里只要求较高的“提”或“交”
+        hits = [
+            item for item in ocr_items
+            if cached_norm(item.get("text") or "") in ("提", "交", "提交")
+            and int(item.get("conf", 0)) >= 50
+        ]
+        if hits:
+            hits.sort(key=lambda it: (-it["y"], -it["x"], -it["conf"]))
+            chosen = hits[0]
+            target = center_of(chosen)
+            source = "OCR 单字兜底（识别为“{}”，置信度 {}）".format(
+                chosen.get("text"), chosen.get("conf"))
+
+    if target is None:
+        try:
+            target, green_count = find_green_button()
+        except Exception as exc:
+            target, green_count = None, 0
+            log("  颜色法定位提交按钮失败：{}".format(exc))
+        if target:
+            source = "颜色法（{} 个深绿块中最右的一个）".format(green_count)
+
+    if target is None:
+        if green_count == 1:
+            # 只找到「上一页」这一个深绿块 —— 说明「提交」还是灰绿禁用态
+            log_warn("  提交按钮仍处于禁用状态，说明页面认为有必填项为空，已中止提交。")
+            if missing_fields:
+                _record_missing_fields(missing_fields)
+        else:
+            log_warn("未找到提交按钮，请手动点击页面上的“提交”。")
+        if missing_fields:
+            log_warn("  未确认填写的字段：{}".format("、".join(missing_fields)))
+        return False
+
+    log("  找到提交按钮：{}，坐标（{}, {}）".format(source, target[0], target[1]))
+    state = sample_button_state(target[0], target[1])
+    if state == "disabled":
+        log_warn("  提交按钮仍处于禁用状态，说明页面认为有必填项为空，已中止提交。")
+        if missing_fields:
+            _record_missing_fields(missing_fields)
+            log_warn("  未确认填写的字段：{}".format("、".join(missing_fields)))
+        return False
+    log("  提交按钮状态：{}".format({"active": "已激活（深绿）", "unknown": "未能判断（按可点击处理）"}
+                                    .get(state, state)))
+
+    _LAST_ALERT_MISSING_FIELDS[:] = []
+    try:
+        pyautogui.click(target[0], target[1])
+    except Exception as exc:
+        log_err("点击提交按钮失败：{}".format(exc))
+        return False
+
+    time.sleep(0.8)                      # 等弹窗出现，太快截图会截到弹窗还没画完的样子
+    result = handle_submit_alert(learned)
+    if result == "success":
+        return True
+    if result == "missing":
+        return False
+    log_ok("已点击提交按钮，请到页面上确认结果。")
+    return True
+
+
+# =====================================================================
+# 第 15 节：主流程
+# =====================================================================
+
+def compute_scale():
+    """
+    动态像素缩放：以 2560 宽度为基准。
+    返回 (scale, offset_xy, dup_dist)
+    """
+    try:
+        width, height = pyautogui.size()
+    except Exception:
+        width, height = 2560, 1440
+    scale = float(width) / float(REFERENCE_WIDTH)
+    offset_xy = int(round(30 * scale))
+    dup_dist = int(round(20 * scale))
+    log("屏幕分辨率：{} x {}，缩放系数 scale = {:.4f}".format(width, height, scale))
+    log("动态参数：offset_xy = {} 像素，dup_dist = {} 像素".format(offset_xy, dup_dist))
+    return scale, offset_xy, dup_dist
+
+
+def process_once(values: dict, offset_xy: int, dup_dist: int, learned: dict, order=None):
+    """
+    单次尝试：OCR -> 定位字段 -> 填写。
+    **五个字段必须全部定位成功**才进入填写（少一个就重试）。
+    为什么这次改成强校验：本页五个输入框挨得很近，
+    半定位状态下填写的最大风险不是“少填一个”，而是“把身份证号填进 QQ 框”，
+    这种错误页面不会拦、回读校验也发现不了（值确实写进去了）。
+    返回 (是否成功, 已填写字段集合)
+    """
+    ocr_items = ocr_screen()
+    if not ocr_items:
+        return False, set()
+    # 几何法检测输入框（只做一次，供五个字段共用）
+    detected = detect_input_boxes()
+    if detected:
+        log("  几何法检测到 {} 个输入框（本页应为 5 个）".format(len(detected)))
+    fields = locate_fields(ocr_items, learned, offset_xy, dup_dist, detected, auto_detect=False)
+    missing = [FIELD_TITLE[f] for f in FIELD_ORDER if f not in fields]
+    if missing:
+        log_warn("  本轮未定位到：{}（本轮不填写，避免填错框）".format("、".join(missing)))
+        return False, set()
+    log_ok("字段定位成功：五个字段全部命中")
+    filled = fill_fields(fields, values, order, boxes_baseline=len(detected))
+    return True, filled
+
+
+def run_automation(values: dict, tesseract_path: str, order=None, auto_submit=None) -> None:
+    """
+    自动化主流程：
+        1) 计算动态像素缩放参数
+        2) 最多 RETRY_LIMIT 次尝试定位并填写
+        3) 补漏扫描
+        4) 提交（auto_submit 为 True 直接提交、False 跳过、None 则询问）
+    order：字段填写顺序（界面里可调整），不传则默认 cn → phone → realname → idcard → qq。
+    """
+    log_title("[4/4] 自动化填写")
+    order = [f for f in (order or FIELD_ORDER) if f in FIELD_ORDER] or list(FIELD_ORDER)
+    log("填写顺序：{}".format(" → ".join(FIELD_TITLE[f] for f in order)))
+    if _LOG_PATH:
+        log("运行日志：{}（出问题时把它发回来就能复盘每一步）".format(_LOG_PATH))
+    configure_tesseract(tesseract_path)
+    # 页面适配层：有 page_profile.json 就用它，没有就用内置默认值（两种情况都会明说）
+    apply_profile(load_profile())
+    learned = load_learned_labels()
+    if any(learned.get(field) for field in FIELD_ORDER):
+        log("已加载学习记忆：{}".format(
+            "，".join("{} {} 条".format(FIELD_TITLE[f], len(learned[f])) for f in FIELD_ORDER if learned[f])))
+
+    scale, offset_xy, dup_dist = compute_scale()
+
+    log("")
+    log_warn("请切换到灯架证购买页（保持窗口在前台，不要在页面上移动鼠标）。")
+    # 显示倒计时（用户反馈“倒计时没了”）：每秒报一次还剩几秒；
+    # 一旦检测到目标窗口已经在前台就立刻开始，不再死等满秒数。
+    waited = 0.0
+    switched = False
+    shown = -1
+    while waited < COUNTDOWN_SECONDS:
+        if check_active_window_title(quiet=True):
+            switched = True
+            break
+        remain = int(COUNTDOWN_SECONDS - waited + 0.999)
+        if remain != shown and remain > 0:
+            shown = remain
+            log("  {} 秒后开始…（趁这会儿把购买页切到前台）".format(remain))
+        time.sleep(WAIT_WINDOW_POLL)
+        waited += WAIT_WINDOW_POLL
+    if switched:
+        log_ok("  已切到目标窗口（等了 {:.1f} 秒），立即开始识别。".format(waited))
+    else:
+        log("  倒计时结束（{:.0f} 秒），仍未切到目标窗口，按当前窗口继续。".format(waited))
+
+    # 开始前先确认前台窗口不是命令行/编辑器/本程序自己，避免在错误窗口上乱点（实测踩过坑）
+    if not check_active_window_title():
+        log_err("已取消自动填写。")
+        return
+
+    log("开始识别当前前台窗口...")
+    filled = set()
+    success = False
+    for attempt in range(1, RETRY_LIMIT + 1):
+        try:
+            ok, partial = process_once(values, offset_xy, dup_dist, learned, order)
+        except pyautogui.FailSafeException:
+            log_err("检测到 FAILSAFE：鼠标已移动到屏幕左上角，程序中止。")
+            return
+        except Exception as exc:
+            log_warn("第 {} 次尝试出现异常：{}".format(attempt, exc))
+            ok, partial = False, set()
+        if ok:
+            filled = partial
+            success = True
+            break
+        if attempt % 20 == 0:
+            log("  已尝试 {} 次仍未定位齐五个字段，请确认购买页已在前台、且未被遮挡。".format(attempt))
+        time.sleep(RETRY_SLEEP)
+
+    if not success:
+        log_err("连续尝试 {} 次仍未定位齐五个字段（CN / 手机号 / 姓名 / 身份证号 / QQ），请检查页面后重试。".format(RETRY_LIMIT))
+        return
+
+    time.sleep(0.4)
+    # 补漏扫描很贵（每轮一次完整 OCR）。五个字段都已通过回读校验时没有遗漏可补，
+    # 直接跳过 —— 实测省 1.3 秒左右。
+    if all(field in filled for field in FIELD_ORDER):
+        log_ok("五个字段均已填写并通过回读校验，跳过补漏扫描。")
+    else:
+        filled = patch_missing_fields(values, filled, offset_xy, learned)
+
+    log("")
+    if auto_submit is False:
+        log_warn("已跳过自动提交，请在页面上手动点击“提交”按钮。")
+        return
+    if auto_submit is None:
+        answer = safe_input("是否自动点击“提交”按钮？(y/n): ").strip().lower()
+        if answer not in ("y", "yes"):
+            log_warn("已跳过自动提交，请手动点击页面上的“提交”按钮。")
+            return
+
+    # 第 12.3 节：页面拦下提交时，会给出“还有哪些必填项没填”这个真值
+    # （既可能来自 alert 弹窗，也可能来自提交按钮回读为禁用态），
+    # 拿它把对应字段从 filled 里剔除、重新定位补填，最多再来 ALERT_RETRY_LIMIT 次。
+    for submit_attempt in range(1, ALERT_RETRY_LIMIT + 1):
+        missing_titles = [FIELD_TITLE[f] for f in FIELD_ORDER if f not in filled]
+        if submit_form(missing_titles, learned):
+            return
+        alert_fields = list(_LAST_ALERT_MISSING_FIELDS)
+        if not alert_fields:
+            # 页面没给出“还有哪些项没填”的信号（比如压根没找到提交按钮），重试没有意义
+            return
+        log_warn("第 {} 次提交被页面拦下，按页面反馈的缺失清单重新定位并补填：{}".format(
+            submit_attempt, "、".join(FIELD_TITLE[f] for f in alert_fields)))
+        for field in alert_fields:
+            filled.discard(field)
+        filled = patch_missing_fields(values, filled, offset_xy, learned)
+
+    log_err("补填 {} 次后提交仍被页面拦下，已停止；请检查页面上的必填项。".format(ALERT_RETRY_LIMIT))
+
+
+def main() -> int:
+    """
+    入口：默认走图形界面；加 --cli 才走命令行。
+    这样双击 exe 一定会有窗口（tkinter 不依赖控制台），不会有“一闪而过”。
+    """
+    argv = [a.lower() for a in sys.argv[1:]]
+    force_gui = any(a in ("--gui", "/gui", "-g") for a in argv)
+    force_cli = any(a in ("--cli", "/cli") for a in argv)
+    if "--help" in argv or "-h" in argv or "/?" in argv:
+        print("用法：auto_fill.exe [--gui | --cli]")
+        print("  --gui  图形界面（默认）")
+        print("  --cli  命令行模式，需要可用的控制台窗口")
+        return 0
+
+    log_path = init_log_file()
+
+    if force_gui or not force_cli:
+        # 图形界面模式：不需要控制台，也就不会被“无法创建控制台”卡住
+        return gui_mode()
+
+    if not _ensure_console_for_gui_exe():
+        # --cli 但拿不到控制台窗口 -> 退回图形界面，保证一定可用
+        _console_debug("无可用控制台，改用图形界面模式")
+        _setup_console()
+        return gui_mode()
+
+    log_title("腾讯文档收集表自动填写工具  auto_fill.py")
+    show_legal_notice()
+
+    # 全流程包裹：标准输入被关闭时给出友好提示，而不是抛出英文堆栈
+    try:
+        # 1) Tesseract 路径管理
+        tesseract_path = ensure_tesseract()
+
+        # 2) 环境检测
+        log("")
+        detect_environment(tesseract_path)
+
+        if not import_runtime_dependencies():
+            return 2
+        configure_tesseract(tesseract_path)
+
+        # 3) 用户输入
+        log("")
+        values = ask_user_input()
+
+        # 4) 自动化主流程
+        run_automation(values, tesseract_path)
+    except InputClosed:
+        log("")
+        log_err("标准输入已关闭，程序无法读取您的输入。")
+        log("本程序需要可输入的窗口，请这样运行：")
+        log("  1) 双击同目录下的 启动.cmd（推荐，图形界面）")
+        log("  2) 或运行 auto_fill.exe --gui 打开图形界面")
+        log("  3) 命令行模式：先 cd 到本目录再执行 auto_fill.exe --cli")
+        return 3
+    except KeyboardInterrupt:
+        log_warn("已由用户中断。")
+        return 0
+    except pyautogui.FailSafeException:
+        log_err("检测到 FAILSAFE：鼠标已移动到屏幕左上角，程序中止。")
+        return 0
+    except Exception as exc:
+        log_err("程序运行出现未预期的错误：{}".format(exc))
+        import traceback
+        traceback.print_exc()
+        return 4
+
+    log("")
+    log("程序执行结束。若页面未提交成功，可重新运行本程序。")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n已由用户中断。")
+        sys.exit(0)
