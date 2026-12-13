@@ -21,6 +21,9 @@
 
 ![界面截图](screenshots/gui.png)
 
+> **不想装 Python？** 直接下免安装版：
+> [最新发布包（解压即用）](../../releases/latest) · [深色模式填写演示视频](../../releases/latest)
+
 ---
 
 ## 目录
@@ -84,7 +87,7 @@
 | 自动填充下拉处理 | 识别浏览器自动填充下拉列表并关闭，避免它遮挡下一个字段 |
 | 补漏扫描 | 对还没填的占位框反向推断字段并补填，最多 3 轮 |
 | 提交 | 三级降级查找"提交"按钮：关键词 → 单字 → 颜色区域 |
-| 顺序可调 | 五个字段的填写顺序可在界面上上下移动 |
+| 留空即跳过 | 界面上留空的字段，既不去识别它的标签，也不会去填写，只处理你真正填了值的字段 |
 | 随时中断 | "紧急停止"按钮；鼠标甩到屏幕左上角也会立刻中断（PyAutoGUI FAILSAFE） |
 | 双模式 | 默认图形界面；`--cli` 走命令行，适合批处理或被别的程序调用 |
 
@@ -111,6 +114,12 @@
 **2. 输入框靠边框几何找，不靠占位文字。** 占位文字（"请输入"）会被 OCR 读丢、读错、或被页面隐藏，
 而输入框的浅灰描边一直都在。做法是阈值切出描边 → 膨胀焊死圆角断口 → 找"被前景包围的空洞"，
 空洞就是输入框内部。这个方法还顺带排除了实心按钮（实心区域没有空洞）。
+
+> 几何法的门槛也必须跟着主题走。深色模式下页面底色灰度 20、卡片 29、输入框内部也是 29
+> （只靠 1 像素的 #4a4a52 描边区分），照搬浅色模式的"内部要够亮"会让几何法整批失效，
+> 全部退到偏移估算；而偏移估算只要差几个像素，点就会落在边框外的卡片底色上——
+> 鼠标确实动了、点击也不报错，但输入框没拿到焦点，粘贴全部落空。
+> 所以深浅两套门槛分开给，兜底偏移也改成「标签底边 + 间距 + 框半高」。
 
 **3. 必须回读校验。** `pyperclip.copy` + `Ctrl+V` 是"发出去了"不等于"填上了"——
 页面可能没聚焦、可能被弹窗挡住、可能用了受控组件不认粘贴。所以每次填写后都裁出输入框区域再 OCR 一次，
@@ -149,7 +158,10 @@ pip install -r requirements.txt
 python auto_fill.py
 ```
 
-界面里填好五个字段 → 点"开始自动填写" → 3 秒倒计时内切到收集表页面并保持前台 → 等它填完。
+界面里填好需要的字段（**不需要的直接留空**）→ 点"开始自动填写" → 3 秒倒计时内切到收集表页面并保持前台 → 等它填完。
+
+> **留空即跳过**：没填值的字段，程序连它的标签都不会去找，更不会去写。
+> 比如只填 `CN`、`手机号`、`姓名` 三个，就只处理这三个框；页面上多出来的框一律不碰。
 
 > **建议**：浏览器 100% 缩放、浅色或深色主题都行（程序会自适应）、页面**不要滚动**、
 > 鼠标别停在页面上（会干扰点击）。屏幕缩放不是 100% 也能用，程序会按 DPI 自动换算坐标。
@@ -230,24 +242,69 @@ PyInstaller 打的包常被误报（它是个自解压的引导程序）。源�
 
 ## 打包成 exe
 
-```powershell
-pip install pyinstaller
+仓库提供两份配置，**推荐用目录版（onedir）**：
 
+### 方式 A：目录版（推荐，稳定、启动快）
+
+```powershell
+pip install -r requirements.txt
+pyinstaller auto_fill.spec --noconfirm
+```
+
+产物在 `dist\腾讯文档收集表自动填写工具\`，双击里面的 exe 即可运行。
+**整个文件夹要一起拷走**，不能只拿 exe。总大小约 200 MB，压缩后约 77 MB，冷启动 0.5 秒左右。
+
+> **务必用 spec 打包，不要只用命令行。**
+> `auto_fill.spec` 里的 `hiddenimports` 是必需品，不是可选项。
+> v1.0.2 的发布包就是因为绕开 spec、直接用命令行打包，
+> 漏掉了 `pytesseract`（纯 Python 包，没有任何库依赖它，PyInstaller 静态分析收不到），
+> 用户一运行就报 `ModuleNotFoundError: No module named 'pytesseract'`。
+
+### 方式 B：单文件版（onefile）
+
+```powershell
+pip install -r requirements.txt
 pyinstaller --noconfirm --clean --onefile --windowed `
-  --name "腾讯文档自动填写工具" `
+  --name "腾讯文档收集表自动填写工具" `
   --icon "auto_fill.ico" `
   --add-data "assets;assets" `
+  --exclude-module pandas --exclude-module matplotlib `
   --hidden-import "PIL._tkinter_finder" `
+  --hidden-import pytesseract --hidden-import pyautogui `
+  --hidden-import pyperclip --hidden-import pygetwindow `
   auto_fill.py
 ```
 
-几点说明：
+产物 `dist\腾讯文档收集表自动填写工具.exe`，约 77 MB，拷一个文件就能跑。
 
-- `--onefile` 打单文件，启动时会先解压到临时目录，慢 1~2 秒；想快就把 `--onefile` 换成 `--onedir`。
+> 单文件模式**必须**手动补上 `--hidden-import pytesseract` 等参数——
+> 原因同上，纯 Python 依赖不会被自动发现。
+
+### 两种方式怎么选
+
+| | 单文件（onefile） | 目录版（onedir） |
+|---|---|---|
+| 分发 | 一个 exe，方便 | 整个文件夹，压缩后约 77 MB |
+| 启动 | 每次先解压到临时目录，慢 | 0.5 秒左右 |
+| 稳定性 | 临时目录被限制时会直接启动失败 | 不依赖临时目录，最稳 |
+
+**已知问题**：onefile 版在部分受限环境（沙箱、组策略限制临时目录写入、某些安全软件）下会启动失败，
+弹窗只有一句 `Failed to execute script`，日志里是
+`[PYI-xxxx:ERROR] Could not create temporary directory!`。
+遇到这种情况换成目录版即可。
+
+其它说明：
+
 - `--windowed` 隐藏控制台。**注意**：隐藏后 `--cli` 模式仍需要控制台，程序会自己 `AllocConsole`，
   拿不到就退回图形界面 —— 不会静默失败。
 - `--add-data "assets;assets"` 把鲸鱼立绘一起打进去，界面上才有形象。
 - `--hidden-import "PIL._tkinter_finder"` 修 Pillow + tkinter 打包后 `PhotoImage` 报错。
+- **`--hidden-import pytesseract` 等依赖必须显式声明**：`pytesseract` / `pyperclip` /
+  `pygetwindow` 都是纯 Python 包，程序里若用 `__import__()` 动态导入，
+  PyInstaller 的静态分析就完全看不到它们。这类漏包不会在打包时报错，
+  只在用户机器上运行时才炸，排查成本很高。源码里已改回静态 `import`，
+  打包脚本里再声明一层 hiddenimports 做双保险。
+- `upx` 默认关闭：UPX 压缩后极容易被杀软误报。
 - 目标机器仍然**需要安装 Tesseract + chi_sim 语言包**（语言包几十 MB，没有打进 exe）。
   想做成完全免安装，可以额外把 `Tesseract-OCR` 目录一起分发，首次运行时手动选择路径。
 
@@ -259,6 +316,7 @@ pyinstaller --noconfirm --clean --onefile --windowed `
 tencent-doc-autofill/
 ├── auto_fill.py              # 主程序（单文件，含 GUI 与 CLI）
 ├── auto_fill.ico             # 程序图标
+├── auto_fill.spec            # PyInstaller 打包配置（pyinstaller auto_fill.spec）
 ├── assets/
 │   └── mascot_*.png          # 界面立绘（可替换成自己的图）
 ├── screenshots/

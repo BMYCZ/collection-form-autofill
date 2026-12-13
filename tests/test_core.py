@@ -65,13 +65,21 @@ def sample_form():
 # 1. 文本归一化
 # --------------------------------------------------------------------------
 def test_normalize_text():
-    check("归一去题号：01 QQ号（必填）…",
-          af.normalize_text("01 QQ号（必填）否则无法联系") == "qq号必填否则无法联系",
+    # v1.0.2 起，尾部括号说明会被剥掉，让“QQ号（必填）否则无法联系”能命中内置候选“QQ号”
+    check("归一去题号与尾部说明：01 QQ号（必填）…",
+          af.normalize_text("01 QQ号（必填）否则无法联系") == "qq号",
           af.normalize_text("01 QQ号（必填）否则无法联系"))
     check("归一去空白与冒号", af.normalize_text("  手机号:  ") == "手机号")
     check("归一去内部空格", af.normalize_text("QQ 号") == "qq号")
     check("归一大小写", af.normalize_text("QQ号") == af.normalize_text("qq号"))
     check("归一空串", af.normalize_text("") == "")
+    # 尾部说明剥离不能误伤：值和正文要保持原样
+    check("剥说明不动值", af.normalize_text("电话号码：13800000000") == "电话号码13800000000",
+          af.normalize_text("电话号码：13800000000"))
+    check("剥说明不动纯数字", af.normalize_text("123456") == "123456")
+    check("剥说明：手机号（必填）", af.normalize_text("手机号（必填）") == "手机号")
+    check("剥说明：OCR 误识括号", af.normalize_text("01 QQ号〈必填)否则联系") == "qq号",
+          af.normalize_text("01 QQ号〈必填)否则联系"))
 
 
 # --------------------------------------------------------------------------
@@ -166,13 +174,46 @@ def test_helpers():
     check("短号码不是身份证号", not af.is_id_card("1234567890"))
 
 
+# --------------------------------------------------------------------------
+# 7. v1.0.2 回归：QQ 号长标签 + 三个「请输入」互不抢占
+# --------------------------------------------------------------------------
+def test_qq_long_label_with_hint():
+    """
+    用户实机截图版式：标签行带“（必填）否则无法联系”，下方各有一个「请输入」。
+    v1.0.1 的 bug：
+        - “QQ号（必填）否则无法联系”被 is_sentence_like 当成正文，QQ 定位失败
+        - 三个「请输入」不独占，CN 抢走全部占位符，手机号坐标与 CN 重叠被裁掉
+    期望：三个字段都能定位，且三框坐标互不重叠。
+    """
+    items = [
+        item("01 QQ号〈必填)否则联系", 130, 300, 260),
+        item("请输入", 200, 344, 80),
+        item("02 姓名或CN", 130, 420, 200),
+        item("请输入", 200, 464, 80),
+        item("03 手机号", 130, 540, 150),
+        item("请输入", 200, 584, 80),
+        item("此题涉及隐私信息，请注意核实收集者身份。", 130, 620, 400),
+        item("提交", 800, 760, 80),
+    ]
+    found = af.locate_fields(items, {f: set() for f in af.FIELD_ORDER}, 30, 20,
+                             detected_boxes=None, auto_detect=False,
+                             fields=["qq", "cn", "phone"])
+    check("QQ 长标签不再被当成正文", not af.is_sentence_like("01 QQ号〈必填)否则联系"))
+    check("三个字段全部定位成功", set(found) == {"qq", "cn", "phone"}, sorted(found))
+    ys = sorted(int(box["box"][1]) for box in found.values())
+    check("三个输入框纵向互不重叠", len(ys) == 3 and ys[1] - ys[0] > 44 and ys[2] - ys[1] > 44, ys)
+    check("真实正文仍被判为正文",
+          af.is_sentence_like("此题涉及隐私信息，请注意核实收集者身份。"))
+
+
 def main():
     print("=" * 60)
     print("auto_fill 纯逻辑单元测试")
     print("=" * 60)
     for func in (test_normalize_text, test_match_exact, test_classify_label_word,
                  test_find_label_five_fields, test_used_words_not_reused,
-                 test_duplicate_box_rejected, test_helpers):
+                 test_duplicate_box_rejected, test_helpers,
+                 test_qq_long_label_with_hint):
         print("\n-- %s" % func.__name__)
         func()
     print("\n" + "=" * 60)

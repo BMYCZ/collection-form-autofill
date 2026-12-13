@@ -11,9 +11,12 @@ env/
 build/
 dist/
 release/
-*.spec
 *.exe
 *.zip
+*.7z
+# auto_fill.spec 是本项目维护的打包配置，需要提交；
+# 只忽略 PyInstaller 自动生成的其他 spec
+# *.spec
 
 # ---- 运行时生成的文件（含个人信息，别提交）----
 tesseract_path.txt
