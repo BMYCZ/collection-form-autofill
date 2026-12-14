@@ -10,6 +10,7 @@ env/
 # ---- 打包产物 ----
 build/
 dist/
+dist_new/
 release/
 *.exe
 *.zip

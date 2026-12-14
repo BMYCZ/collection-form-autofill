@@ -173,6 +173,57 @@ def test_helpers():
     check("身份证号末位 X 合法", af.is_id_card("11010119900307123X"))
     check("短号码不是身份证号", not af.is_id_card("1234567890"))
 
+    # v1.1.2：同时含“姓名”和“CN”的标签要判成姓名（纯 CN 字段不会写“姓名”）
+    learned_none = {field: [] for field in af.FIELD_ORDER}
+    check("「姓名或CN」判成姓名",
+          af.classify_label_word("*灯架证申请人姓名或CN", learned_none) == "realname",
+          af.classify_label_word("*灯架证申请人姓名或CN", learned_none))
+    check("纯 CN 标签仍判成 CN",
+          af.classify_label_word("*灯架证申请人cn", learned_none) == "cn",
+          af.classify_label_word("*灯架证申请人cn", learned_none))
+
+
+# --------------------------------------------------------------------------
+# 6b. 不经过剪贴板的写入：SendInput 事件序列 + CDP 写入凭证
+# --------------------------------------------------------------------------
+def test_direct_input():
+    """
+    逐字键入的关键是把文本拆成正确的 UTF-16 码元序列：
+    中文在 BMP 内一个码元，emoji 必须拆成高低代理两个码元，否则会乱码或被吞。
+    """
+    events = af._unicode_input_events("A1")
+    check("ASCII 字符各两次事件", len(events) == 4, len(events))
+    check("先按下再抬起",
+          [flag for flag, _ in events] == [af.KEYEVENTF_UNICODE,
+                                           af.KEYEVENTF_UNICODE | af.KEYEVENTF_KEYUP] * 2, events)
+    check("码元就是字符编号", [code for _, code in events] == [65, 65, 49, 49], events)
+
+    events = af._unicode_input_events("张三")
+    check("中文各两个事件", len(events) == 4, len(events))
+    check("中文码元正确", [code for _, code in events] == [24352, 24352, 19977, 19977], events)
+
+    events = af._unicode_input_events("😀")
+    check("增补字符拆成两个码元", len(events) == 4, len(events))
+    check("高低代理码元正确",
+          [code for _, code in events] == [0xD83D, 0xD83D, 0xDE00, 0xDE00], events)
+
+    check("空文本没有事件", af._unicode_input_events("") == [])
+
+    # CDP 读到的行要带“页面地址 + 元素下标”，填写阶段才能直接走 DevTools 协议写值
+    values = {"cn": "x"}
+    learned = {field: [] for field in af.FIELD_ORDER}
+    rows = [{"name": "灯架证申请人cn", "x": 10, "y": 300, "w": 200, "h": 30,
+             "value": "", "element": None, "strategy": "CDP",
+             "cdp": {"ws_url": "ws://127.0.0.1:9222/devtools/page/1", "idx": 3}}]
+    fields, _accepted = af.edits_to_fields(rows, values, learned, None)
+    info = fields["cn"]
+    check("CDP 字段保留写入凭证", info.get("cdp", {}).get("idx") == 3, info.get("cdp"))
+    check("CDP 字段策略标记正确", info.get("strategy") == "CDP", info.get("strategy"))
+    check("没有 CDP 信息的行该字段为 None",
+          af.edits_to_fields([{"name": "姓名", "x": 10, "y": 300, "w": 200, "h": 30,
+                               "value": ""}], {"realname": "y"}, learned, None)[0]
+          ["realname"].get("cdp") is None)
+
 
 # --------------------------------------------------------------------------
 # 7. v1.0.2 回归：QQ 号长标签 + 三个「请输入」互不抢占
@@ -319,7 +370,7 @@ def main():
     print("=" * 60)
     for func in (test_normalize_text, test_match_exact, test_classify_label_word,
                  test_find_label_five_fields, test_used_words_not_reused,
-                 test_duplicate_box_rejected, test_helpers,
+                 test_duplicate_box_rejected, test_helpers, test_direct_input,
                  test_qq_long_label_with_hint, test_structured_locator,
                  test_process_once_fallback_merge):
         print("\n-- %s" % func.__name__)

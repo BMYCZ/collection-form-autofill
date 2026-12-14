@@ -926,7 +926,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 LEARNED_LABELS_FILE = os.path.join(APP_DIR, "learned_labels.txt")   # 学习到的标签记忆
@@ -948,6 +948,11 @@ RETRY_SLEEP = 0.1                 # 每次重试间隔（秒）
 PATCH_SCAN_LIMIT = 3              # 补漏扫描最大轮数（每轮一次完整 OCR，不宜过多）
 CLICK_SETTLE = 0.18               # 点击后等待输入框聚焦的时间
 PASTE_SETTLE = 0.12               # 粘贴后等待页面把内容画出来的时间（回读读的是渲染结果）
+TYPE_INTERVAL = 0.004             # 逐字键入时每个字符之间的间隔（秒）
+# 写入方式：默认用剪贴板粘贴（一次完成，最稳也最快）。
+# 置 True 后完全不用剪贴板，改用 SendInput 逐字键入：
+# 由命令行 --no-clipboard 或环境变量 AUTOFILL_NO_CLIPBOARD=1 打开。
+DIRECT_INPUT_ONLY = False
 PYAUTOGUI_PAUSE = 0.02            # pyautogui 每个动作之后的固定延迟（原本 0.1 秒，纯拖速度）
 CLIP_SENTINEL = "\u0001autofill-readback\u0001"   # 剪贴板哨兵：回读还是它 = Ctrl+C 没生效
 BOX_FOCUS_CHANGE_MIN = 45         # 边框颜色变化多少才算“焦点进框了”（RGB 单通道差，0~255）
@@ -2744,6 +2749,14 @@ def classify_label_word(word: str, learned: dict):
     # 身份证号必须最先判：它同时含「证」和「号」，晚一步就会被 QQ / 姓名抢走
     if _exact("idcard"):
         return "idcard"
+    # 「姓名或CN」这种“姓名 + 呼号”写在一起的标签一律判成姓名：
+    # 纯 CN 字段不会写“姓名”（腾讯文档的真实表单里两者是两个独立输入框，已实测），
+    # 而姓名框常写作“姓名或CN / 姓名/CN”。先抢到 CN 分支会让两个框互相顶掉。
+    # v1.1.2 修复：结构化定位（UIA/CDP）以前会把「*灯架证申请人姓名或CN」判成 CN，
+    # 导致真实页面上的姓名框永远定位不到。
+    combo = "".join((word or "", stripped or "")).lower()
+    if "姓名" in combo and "cn" in combo:
+        return "realname"
     # 姓名必须排在 CN 前面：CN 的候选表里有「姓名或CN」「姓名/CN」，
     # 而 match_exact 第 3 条允许“词被候选包含”，于是裸词「姓名」会先命中 CN 分支，
     # 把姓名框判成 CN 框（自检脚本实测踩过这个坑）。
@@ -4006,6 +4019,7 @@ CDP_JS_INPUTS = r"""
     if (el.type === 'hidden' || el.disabled || el.readOnly) { continue; }
     var rect = el.getBoundingClientRect();
     if (rect.width < 20 || rect.height < 8) { continue; }
+    el.__afIdx = i;                       // 记住它在 querySelectorAll 里的下标，供写入时聚焦
     var label = '';
     if (el.labels && el.labels.length) { label = el.labels[0].innerText || ''; }
     if (!label) { label = el.getAttribute('aria-label') || ''; }
@@ -4015,6 +4029,7 @@ CDP_JS_INPUTS = r"""
       if (holder) { label = (holder.innerText || '').split('\n')[0] || ''; }
     }
     out.push({
+      idx: i,                            // querySelectorAll 下标：写入时按它定位元素
       name: (label || '').replace(/\s+/g, ' ').trim().slice(0, 80),
       placeholder: el.getAttribute('placeholder') || '',
       value: el.value || '',
@@ -4025,6 +4040,28 @@ CDP_JS_INPUTS = r"""
     });
   }
   return out;
+})()
+"""
+
+# 聚焦并全选第 %d 个输入框（下标与 CDP_JS_INPUTS 用的 querySelectorAll 一致）。
+# select() 选中的内容会被随后的 Input.insertText 整段替换，等价于“全选后重新输入”。
+CDP_JS_FOCUS = r"""
+(function () {
+  var nodes = document.querySelectorAll('input, textarea');
+  var el = nodes[%d];
+  if (!el) { return false; }
+  el.focus();
+  if (el.select) { el.select(); }
+  return document.activeElement === el;
+})()
+"""
+
+# 读回第 %d 个输入框的值（写入后校验用）。
+CDP_JS_VALUE = r"""
+(function () {
+  var nodes = document.querySelectorAll('input, textarea');
+  var el = nodes[%d];
+  return el ? (el.value || '') : null;
 })()
 """
 
@@ -4213,7 +4250,10 @@ def edits_to_fields(rows, values: dict, learned: dict, window_rect=None):
                       "y": max(int(row["y"]) - 24, 0),
                       "w": width, "h": 22, "conf": 100},
             "box": (center[0], center[1], width, height),
-            "strategy": "UIA",
+            "strategy": row.get("strategy") or "UIA",
+            # CDP 读到的行带着“页面地址 + 元素下标”，写值时可以直接走 DevTools 协议；
+            # UIA 行没有这两个字段，这里就是 None。
+            "cdp": row.get("cdp"),
         }
         accepted.append(row)
     return fields, accepted
@@ -4496,10 +4536,12 @@ def cdp_pick_target(port: int, title_hint: str = ""):
     return pages[0]["webSocketDebuggerUrl"], pages[0].get("title", "")
 
 
-def cdp_evaluate(ws_url: str, expression: str, timeout: float = CDP_TIMEOUT):
+def cdp_command(ws_url: str, method: str, params: dict, timeout: float = CDP_TIMEOUT):
     """
-    在页面里执行一段 JS 并把结果按值取回（Runtime.evaluate + returnByValue）。
-    这里自带一个极简 WebSocket 客户端，避免为一条调试请求引入额外依赖。
+    向页面发一条 DevTools 协议命令，返回回复里的 result 对象（失败返回 None）。
+
+    这里自带一个极简 WebSocket 客户端，避免为两条调试命令再引入 websocket 库。
+    只做一问一答：发一帧、等 id 对得上的回复，拿到结果就断开连接。
     """
     import socket
     import urllib.parse
@@ -4518,11 +4560,7 @@ def cdp_evaluate(ws_url: str, expression: str, timeout: float = CDP_TIMEOUT):
         sock.settimeout(timeout)
         if not _ws_handshake(sock, host, port, path):
             return None
-        command = json.dumps({
-            "id": 1, "method": "Runtime.evaluate",
-            "params": {"expression": expression, "returnByValue": True,
-                       "awaitPromise": False, "userGesture": True},
-        })
+        command = json.dumps({"id": 1, "method": method, "params": params})
         sock.sendall(_ws_frame(command.encode("utf-8"), opcode=1))
         buffer = b""
         deadline = time.time() + timeout
@@ -4539,8 +4577,12 @@ def cdp_evaluate(ws_url: str, expression: str, timeout: float = CDP_TIMEOUT):
                     continue
                 if message.get("id") != 1:
                     continue
-                result = message.get("result", {}).get("result", {})
-                return result.get("value")
+                if message.get("error"):
+                    _console_debug("CDP 命令 {} 失败：{}".format(
+                        method, message.get("error")))
+                    return None
+                result = message.get("result")
+                return result if isinstance(result, dict) else None
             try:
                 chunk = sock.recv(65536)
             except Exception:
@@ -4554,6 +4596,73 @@ def cdp_evaluate(ws_url: str, expression: str, timeout: float = CDP_TIMEOUT):
             sock.close()
         except Exception:
             pass
+
+
+def cdp_evaluate(ws_url: str, expression: str, timeout: float = CDP_TIMEOUT):
+    """在页面里执行一段 JS 并按值取回结果（Runtime.evaluate + returnByValue）。"""
+    result = cdp_command(ws_url, "Runtime.evaluate", {
+        "expression": expression,
+        "returnByValue": True,
+        "awaitPromise": False,
+        "userGesture": True,
+    }, timeout)
+    if not isinstance(result, dict):
+        return None
+    inner = result.get("result")
+    if not isinstance(inner, dict):
+        return None
+    return inner.get("value")
+
+
+def cdp_insert_text(ws_url: str, idx: int, value: str) -> bool:
+    """
+    在页面内部把值写进第 idx 个输入框：不碰鼠标、不碰剪贴板、不要求窗口在前台。
+
+    两步：先用 JS 聚焦并全选，再用 Input.insertText 注入文本。
+    为什么不直接 el.value = value：React/Vue 这类受控组件读的是自己那层状态，
+    直接改 DOM 值不会触发框架更新，下一次重渲染就把值冲掉了；
+    insertText 走的是浏览器真正的文本输入通道，会派发 beforeinput/input 事件，
+    框架能收到变化，光标位置和撤销栈也与用户手输一致。
+    """
+    if cdp_evaluate(ws_url, CDP_JS_FOCUS % int(idx)) is not True:
+        _console_debug("CDP 聚焦第 {} 个输入框失败".format(int(idx)))
+        return False
+    return cdp_command(ws_url, "Input.insertText", {"text": value}) is not None
+
+
+def cdp_read_value(ws_url: str, idx: int):
+    """读回第 idx 个输入框的当前值（读不到返回 None）。"""
+    return cdp_evaluate(ws_url, CDP_JS_VALUE % int(idx))
+
+
+def cdp_fill_field(cdp_info: dict, value: str) -> bool:
+    """
+    用 DevTools 协议给一个字段赋值，并读回确认是否真的写进去了。
+    返回 True 表示页面里的值与目标值一致。
+    """
+    ws_url = (cdp_info or {}).get("ws_url")
+    idx = (cdp_info or {}).get("idx")
+    if not ws_url or idx is None or int(idx) < 0:
+        return False
+    if not cdp_insert_text(ws_url, int(idx), value):
+        return False
+    current = cdp_read_value(ws_url, int(idx))
+    if current is None:
+        return False
+    return str(current).strip() == str(value).strip()
+
+
+def _as_int(value, default: int = -1) -> int:
+    """
+    把 CDP 读回来的值转成整数（JS 侧可能给 None、浮点数或数字字符串）。
+
+    注意不能用 `int(x or -1)` 这种写法：元素下标 0 是合法值，
+    而 0 是假值，会被悄悄改成 -1，导致第一个输入框永远写不进去。
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def cdp_locate_fields(values: dict, learned: dict, title_hint: str = ""):
@@ -4582,6 +4691,9 @@ def cdp_locate_fields(values: dict, learned: dict, title_hint: str = ""):
                     "h": int(item.get("h", 0)),
                     "value": str(item.get("value", "")),
                     "element": None,
+                    "strategy": "CDP",
+                    # 记下“在哪个页面、第几个输入框”：后面可以直接走 DevTools 协议写值
+                    "cdp": {"ws_url": ws_url, "idx": _as_int(item.get("idx"))},
                 })
             except Exception:
                 continue
@@ -4975,13 +5087,129 @@ def verify_value_landed(box: tuple, value: str, allow_select: bool = True):
     return _value_matches(slow_text, wanted)
 
 
+KEYEVENTF_KEYUP = 0x0002          # SendInput：松开
+KEYEVENTF_UNICODE = 0x0004        # SendInput：wScan 里是 Unicode 码元，而不是虚拟键码
+INPUT_KEYBOARD = 1                # SendInput：键盘类事件
+_SEND_INPUT_CACHE = {}            # 惰性构建的 ctypes 结构体与函数
+
+
+def _unicode_input_events(value: str):
+    """
+    把文本拆成一串 SendInput 键盘事件：[(flags, code), ...]（纯函数，便于测试）。
+
+    为什么不能整段一次送进去：KEYEVENTF_UNICODE 一次只承载一个 UTF-16 码元。
+    常用汉字都在 BMP 内，一个码元即可；emoji 等增补平面字符必须拆成
+    高低代理两个码元依次发送，否则屏幕上会出现乱码或直接吞字。
+    """
+    events = []
+    for char in value:
+        code = ord(char)
+        if code > 0xFFFF:
+            code -= 0x10000
+            units = (0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF))
+        else:
+            units = (code,)
+        for unit in units:
+            events.append((KEYEVENTF_UNICODE, unit))
+            events.append((KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, unit))
+    return events
+
+
+def _send_input_api():
+    """
+    惰性构建 SendInput 需要的 ctypes 结构体，失败返回 None。
+
+    结构体按官方定义逐字段对齐（ULONG_PTR 用 c_size_t 代替）：
+    对齐错了 SendInput 会返回 0，而且 GetLastError 也拿不到原因。
+    """
+    if "api" in _SEND_INPUT_CACHE:
+        return _SEND_INPUT_CACHE["api"]
+    api = None
+    try:
+        from ctypes import wintypes
+
+        # 注意：INPUT 的 union 必须把三种输入都写全（鼠标/键盘/硬件），
+        # 否则 ctypes.sizeof(INPUT) 算出来是 32 而不是 40，
+        # SendInput 会因为参数大小不对直接返回 0 —— 而且它不抛异常、不报错。
+        # 这个坑是实测出来的：只写 KEYBDINPUT 时所有字符都被静默丢弃。
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                        ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                        ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                        ("dwExtraInfo", ctypes.c_size_t)]
+
+        class HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                        ("wParamH", wintypes.WORD)]
+
+        class INPUT(ctypes.Structure):
+            class _U(ctypes.Union):
+                _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+            _anonymous_ = ("u",)
+            _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+        send = ctypes.windll.user32.SendInput
+        send.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+        send.restype = wintypes.UINT
+        api = (INPUT, KEYBDINPUT, send)
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("SendInput 不可用：%r" % (exc,))
+    _SEND_INPUT_CACHE["api"] = api
+    return api
+
+
+def type_text_unicode(value: str, delay: float = TYPE_INTERVAL) -> bool:
+    """
+    用 SendInput 把字符直接“敲”进当前焦点框：不写剪贴板、不经过输入法。
+
+    为什么需要它：pyautogui.typewrite 只认键盘键表里的 ASCII 字符，
+    中文会被静默丢弃——不报错、也一个字符都不输入，拿它兜底等于什么都没做
+    （实测 pg.typewrite('张三') 打印成功但屏幕上没有任何字符）。
+    KEYEVENTF_UNICODE 是系统级“输入这个字符”，中文与符号都能进，
+    而且不占用用户剪贴板，也不怕别的程序在后台抢剪贴板。
+    返回 True 表示所有字符都成功投递（不代表页面一定接受了，仍要回读校验）。
+    """
+    api = _send_input_api()
+    if api is None or not value:
+        return False
+    INPUT, KEYBDINPUT, send = api
+    try:
+        for flags, code in _unicode_input_events(value):
+            event = INPUT(type=INPUT_KEYBOARD)
+            event.ki = KEYBDINPUT(0, code, flags, 0, 0)
+            if send(1, ctypes.byref(event), ctypes.sizeof(INPUT)) != 1:
+                return False
+            if delay:
+                time.sleep(delay)
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("逐字输入失败：%r" % (exc,))
+        return False
+    return True
+
+
 def paste_value(value: str) -> None:
-    """把值写入剪贴板并粘贴（剪贴板写入失败时退回逐字键入）。"""
+    """
+    把值写进当前焦点框。
+
+    默认走剪贴板粘贴：一次完成，长文本也快。
+    打开 DIRECT_INPUT_ONLY（--no-clipboard）后改为 SendInput 逐字键入，
+    完全绕开剪贴板——适合剪贴板被别的程序占用、或不想污染用户剪贴板的场景。
+    """
+    if DIRECT_INPUT_ONLY:
+        if type_text_unicode(value):
+            return
+        log_warn("逐字键入不可用，退回剪贴板粘贴。")
     try:
         pyperclip.copy(value)
-    except Exception as exc:
+    except Exception as exc:                    # noqa: BLE001
         log_warn("剪贴板写入失败（{}），改为逐字键入。".format(exc))
-        pyautogui.typewrite(value, interval=0.05)
+        if not type_text_unicode(value):
+            log_err("  逐字键入也没有成功，这个框可能需要手动填写。")
         return
     time.sleep(0.03)
     pyautogui.hotkey("ctrl", "v")
@@ -5137,9 +5365,12 @@ def fill_one_field(box: tuple, value: str, label_text: str = "", prepared: bool 
         pyautogui.hotkey("ctrl", "a")
         time.sleep(0.05)
     try:
-        pyautogui.typewrite(value, interval=0.06)
+        # 逐字键入走 SendInput：pyautogui.typewrite 只认 ASCII 键表，
+        # 中文会被静默丢弃（不报错也不输入），不能拿它给中文兜底。
+        if not type_text_unicode(value):
+            pyautogui.typewrite(value, interval=0.06)     # 纯 ASCII 时的老办法
         time.sleep(0.3)
-    except Exception as exc:
+    except Exception as exc:                    # noqa: BLE001
         log_err("  逐字键入失败：{}".format(exc))
 
     ok = verify_value_landed(box, value, focused)
@@ -5299,6 +5530,20 @@ def fill_fields(fields: dict, values: dict, order=None, boxes_baseline: int = 0)
             box[0], box[1],
             box[2] if len(box) >= 4 else "?", box[3] if len(box) >= 4 else "?",
             strategy))
+        cdp_info = info.get("cdp")
+        if cdp_info:
+            # CDP 路径最干净：在页面内部注入文本，不用点鼠标、不用剪贴板，
+            # 也不要求窗口在前台（坐标和焦点都不参与）。
+            try:
+                if cdp_fill_field(cdp_info, value):
+                    log("  已通过 DevTools 协议写入{}：{}（未使用鼠标与剪贴板）".format(
+                        FIELD_TITLE.get(field, field), value))
+                    filled.add(field)
+                    continue
+                log_warn("  DevTools 协议写入{}未确认，改回鼠标点击 + 粘贴。".format(
+                    FIELD_TITLE.get(field, field)))
+            except Exception as exc:            # noqa: BLE001
+                _console_debug("CDP 写入失败：%r" % (exc,))
         try:
             if fill_one_field(info["box"], value, info["label"]["text"]):
                 filled.add(field)
@@ -6065,13 +6310,18 @@ def main() -> int:
     入口：默认走图形界面；加 --cli 才走命令行。
     这样双击 exe 一定会有窗口（tkinter 不依赖控制台），不会有“一闪而过”。
     """
+    global DIRECT_INPUT_ONLY
     argv = [a.lower() for a in sys.argv[1:]]
     force_gui = any(a in ("--gui", "/gui", "-g") for a in argv)
     force_cli = any(a in ("--cli", "/cli") for a in argv)
+    # 完全不用剪贴板的写入模式：适合剪贴板被占用、或不想覆盖用户剪贴板内容的场景
+    if "--no-clipboard" in argv or os.environ.get("AUTOFILL_NO_CLIPBOARD") == "1":
+        DIRECT_INPUT_ONLY = True
     if "--help" in argv or "-h" in argv or "/?" in argv:
-        print("用法：auto_fill.exe [--gui | --cli]")
-        print("  --gui  图形界面（默认）")
-        print("  --cli  命令行模式，需要可用的控制台窗口")
+        print("用法：auto_fill.exe [--gui | --cli] [--no-clipboard]")
+        print("  --gui           图形界面（默认）")
+        print("  --cli           命令行模式，需要可用的控制台窗口")
+        print("  --no-clipboard  不用剪贴板，改为逐字键入（默认粘贴，更快）")
         return 0
 
     init_log_file()
