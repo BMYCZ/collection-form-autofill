@@ -106,6 +106,6 @@ d.text((86, 818), "学习记忆：模糊匹配成功的新标签写入 learned_l
        font=f(19), fill=MUTED)
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-out = os.path.join(root, "docs", "原理图.png")
+out = os.path.join(root, "docs", "workflow.png")
 img.save(out, "PNG", optimize=True)
 print(out)
