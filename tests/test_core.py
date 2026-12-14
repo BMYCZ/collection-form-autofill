@@ -321,9 +321,18 @@ def test_process_once_fallback_merge():
     才暴露出来。这里用假后端把那条分支钉住。
     """
     names = ("locate_fields_structured", "ocr_screen", "detect_input_boxes",
-             "locate_fields", "_fill_located_fields", "_UIA_ROWS", "_UIA_SNAPSHOT")
+             "locate_fields", "_fill_located_fields", "_UIA_ROWS", "_UIA_SNAPSHOT",
+             "current_environment", "get_active_window_rect", "_UIA_WINDOW_RECT")
     saved = {name: getattr(af, name) for name in names}
     seen = {}
+
+    # 这条分支只在“浏览器（结构化模式）”下才会走；测试里固定住环境，
+    # 否则结果会随跑测试时的前台窗口变化（例如前台是小程序就整段跳过）。
+    af.current_environment = lambda: {"kind": af.ENV_BROWSER, "process": "msedge.exe",
+                                      "label": "浏览器网页",
+                                      "mode": af.ENV_MODE_STRUCTURED}
+    af.get_active_window_rect = lambda: (0, 0, 1280, 800)
+    af._UIA_WINDOW_RECT = (0, 0, 1280, 800)
 
     def fake_struct(values, learned):
         return {"qq": {"label": {"text": "QQ号", "x": 10, "y": 10, "w": 80, "h": 26,
@@ -365,10 +374,34 @@ def test_process_once_fallback_merge():
 
 
 def test_environment_detection():
-    info = af.detect_target_environment(0)
-    check("环境识别：返回四要素",
-          all(key in info for key in ("kind", "label", "mode", "process")), info)
-    check("环境识别：未知窗口回落结构化模式", info["mode"] == af.ENV_MODE_STRUCTURED, info)
+    # 环境识别会去问“前台窗口是谁”，所以测试里把两个系统查询换成假值，
+    # 否则结果取决于跑测试时最前面是哪个窗口（本机就出现过时通时不通）。
+    saved = (af.window_process_name, af.window_class_name, dict(af._ENV_CACHE))
+    try:
+        af.window_process_name = lambda hwnd: "explorer.exe"
+        af.window_class_name = lambda hwnd: "CabinetWClass"
+        af._ENV_CACHE.update({"hwnd": None, "info": None})
+        info = af.detect_target_environment(0)
+        check("环境识别：返回四要素",
+              all(key in info for key in ("kind", "label", "mode", "process")), info)
+        check("环境识别：未知窗口回落结构化模式",
+              info["mode"] == af.ENV_MODE_STRUCTURED, info)
+        af._ENV_CACHE.update({"hwnd": None, "info": None})
+        af.window_process_name = lambda hwnd: "wechatappex.exe"
+        info = af.detect_target_environment(0)
+        check("环境识别：小程序走 OCR 模式",
+              info["mode"] == af.ENV_MODE_OCR_FIRST and info["kind"] == af.ENV_MINIPROGRAM,
+              info)
+        af._ENV_CACHE.update({"hwnd": None, "info": None})
+        af.window_process_name = lambda hwnd: "msedge.exe"
+        info = af.detect_target_environment(0)
+        check("环境识别：Edge 走结构化模式",
+              info["mode"] == af.ENV_MODE_STRUCTURED and info["kind"] == af.ENV_BROWSER,
+              info)
+    finally:
+        af.window_process_name, af.window_class_name = saved[0], saved[1]
+        af._ENV_CACHE.clear()
+        af._ENV_CACHE.update(saved[2])
     check("环境识别：OCR 模式的中文说明",
           af.environment_mode_label({"mode": af.ENV_MODE_OCR_FIRST}) == "OCR 模式")
     # 直接验证分类表：不改动系统状态，只查表
@@ -415,6 +448,44 @@ def test_memory_hot_path():
             os.remove(tmp)
 
 
+def test_locator_prefers_cdp_port():
+    """调试端口开着时，结构化定位必须先走 DevTools（不点鼠标、不碰剪贴板）。"""
+    import auto_fill as af
+
+    values = {"qq": "123456789", "realname": "张三"}
+    saved = (af.cdp_available_port, af.cdp_locate_fields, af.uia_locate_fields,
+             af._CDP_HINT_SHOWN[0])
+    order = []
+
+    def fake_port():
+        return 9222
+
+    def fake_cdp(vals, learned, hint=""):
+        order.append("cdp")
+        return {"qq": {"x": 1, "y": 2, "cdp": {"ws_url": "ws", "idx": 0}},
+                "realname": {"x": 3, "y": 4, "cdp": {"ws_url": "ws", "idx": 1}}}, []
+
+    def fake_uia(vals, learned, hwnd):
+        order.append("uia")
+        return {}, []
+
+    try:
+        af.cdp_available_port = fake_port
+        af.cdp_locate_fields = fake_cdp
+        af.uia_locate_fields = fake_uia
+        fields, backend = af.locate_fields_structured(values, {})
+        check("调试端口开着时选 DevTools", backend == "cdp", backend)
+        check("没有先走 UIA", order == ["cdp"], order)
+
+        af.cdp_available_port = lambda: 0
+        order.clear()
+        af.locate_fields_structured(values, {})
+        check("端口没开时回落 UIA", order[:1] == ["uia"], order)
+    finally:
+        (af.cdp_available_port, af.cdp_locate_fields, af.uia_locate_fields) = saved[:3]
+        af._CDP_HINT_SHOWN[0] = saved[3]
+
+
 def main():
     print("=" * 60)
     print("auto_fill 纯逻辑单元测试")
@@ -424,7 +495,7 @@ def main():
                  test_duplicate_box_rejected, test_helpers, test_direct_input,
                  test_qq_long_label_with_hint, test_structured_locator,
                  test_process_once_fallback_merge, test_environment_detection,
-                 test_memory_hot_path):
+                 test_memory_hot_path, test_locator_prefers_cdp_port):
         print("\n-- %s" % func.__name__)
         func()
     print("\n" + "=" * 60)

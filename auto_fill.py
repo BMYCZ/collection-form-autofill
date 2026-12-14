@@ -47,6 +47,7 @@ import ctypes
 import ctypes.wintypes
 import threading
 import subprocess
+import socket
 
 # =====================================================================
 # 第 0 节：控制台 / 编码环境初始化
@@ -961,7 +962,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 UI_SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")           # 界面选项记忆（勾选框）
@@ -4069,6 +4070,7 @@ UIA_LABEL_LEFT_MAX = 160               # 控件左侧多远之内算"它的标�
 UIA_CHROME_NAMES = ("地址和搜索栏", "搜索框", "地址栏", "搜索或输入网址", "搜索或转到",
                     "find a release", "address and search bar", "search box")
 CDP_PORTS = (9222, 9223, 9333)        # 只探测这几个常见的调试端口，不做端口扫描
+_CDP_HINT_SHOWN = [False]             # “没开调试端口”的提示只打一次，避免重试时刷屏
 CDP_TIMEOUT = 2.0
 CDP_JS_INPUTS = r"""
 (function () {
@@ -4084,14 +4086,29 @@ CDP_JS_INPUTS = r"""
     var rect = el.getBoundingClientRect();
     if (rect.width < 20 || rect.height < 8) { continue; }
     el.__afIdx = i;                       // 记住它在 querySelectorAll 里的下标，供写入时聚焦
+    // 字段名的取值顺序：真 label 元素 > aria-labelledby > aria-label > 所在行文字 > placeholder。
+    // 腾讯文档把字段名写成普通 div，不在 <label> 里，所以要退到“所在行的第一段文字”。
     var label = '';
     if (el.labels && el.labels.length) { label = el.labels[0].innerText || ''; }
-    if (!label) { label = el.getAttribute('aria-label') || ''; }
-    if (!label) { label = el.getAttribute('placeholder') || ''; }
     if (!label) {
-      var holder = el.closest('div,li,tr,section');
-      if (holder) { label = (holder.innerText || '').split('\n')[0] || ''; }
+      var byId = el.getAttribute('aria-labelledby');
+      var byEl = byId ? document.getElementById(byId) : null;
+      if (byEl) { label = byEl.innerText || ''; }
     }
+    if (!label) { label = el.getAttribute('aria-label') || ''; }
+    if (!label) {
+      var ph = el.getAttribute('placeholder') || '';
+      var holder = el.closest('div,li,tr,section,form,fieldset');
+      for (var hop = 0; holder && hop < 4; hop++) {
+        var lines = (holder.innerText || '').split('\n')
+          .map(function (s) { return s.replace(/\s+/g, ' ').trim(); })
+          .filter(function (s) { return s && s !== ph; });
+        if (lines.length) { label = lines[0]; break; }
+        holder = holder.parentElement
+          ? holder.parentElement.closest('div,li,tr,section,form,fieldset') : null;
+      }
+    }
+    if (!label) { label = el.getAttribute('placeholder') || ''; }
     out.push({
       idx: i,                            // querySelectorAll 下标：写入时按它定位元素
       name: (label || '').replace(/\s+/g, ' ').trim().slice(0, 80),
@@ -4580,6 +4597,51 @@ def cdp_list_targets(port: int):
         return data if isinstance(data, list) else []
     except Exception:
         return []
+
+
+def cdp_port_open(port: int, timeout: float = 0.25) -> bool:
+    """
+    只探测端口有没有人监听。
+    被拒绝会立刻返回，不会拖慢“浏览器没开调试端口”的普通场景。
+    """
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def cdp_available_port():
+    """返回第一个开着的调试端口；都没有就返回 0。"""
+    for port in CDP_PORTS:
+        if cdp_port_open(port):
+            return port
+    return 0
+
+
+def check_cdp_cli() -> int:
+    """
+    --check-cdp 自检：确认浏览器调试端口是不是真的开着。
+    只读端口，不截图、不填表、不动鼠标。
+    """
+    print("调试端口自检（{}）".format("/".join(str(p) for p in CDP_PORTS)))
+    for port in CDP_PORTS:
+        if not cdp_port_open(port):
+            print("  [未开] 端口 {}".format(port))
+            continue
+        pages = [t for t in cdp_list_targets(port) if t.get("type") == "page"]
+        if not pages:
+            print("  [提示] 端口 {} 开着，但没有可操作的网页标签".format(port))
+            continue
+        print("  [通过] 端口 {} 已开放，检测到 {} 个网页标签".format(port, len(pages)))
+        for item in pages[:10]:
+            title = (item.get("title") or "").strip() or (item.get("url") or "")
+            print("    - {}".format(title[:60]))
+        print("  结论：可以用 DevTools 直写（不点鼠标、不碰剪贴板、不要求前台）。")
+        return 0
+    print("  结论：没检测到调试端口。请把所有浏览器窗口完全关闭后，")
+    print("        再用带 --remote-debugging-port=9222 的快捷方式重新打开。")
+    return 1
 
 
 def cdp_pick_target(port: int, title_hint: str = ""):
@@ -5085,7 +5147,18 @@ def locate_fields_structured(values: dict, learned: dict):
         hwnd = ctypes.windll.user32.GetForegroundWindow()
     except Exception:
         hwnd = 0
-    for backend in LOCATOR_BACKENDS:
+    backends = list(LOCATOR_BACKENDS)
+    # 调试端口开着就优先走 DevTools：直写输入框，不点鼠标、不碰剪贴板、不要求前台。
+    port = cdp_available_port()
+    if port and "cdp" in backends:
+        backends.remove("cdp")
+        backends.insert(0, "cdp")
+        log("  检测到调试端口 {}，优先用 DevTools 直写（不点鼠标、不碰剪贴板）。".format(port))
+    elif not port and not _CDP_HINT_SHOWN[0]:
+        _CDP_HINT_SHOWN[0] = True
+        log("  未检测到调试端口（{}）：浏览器启动时没带 --remote-debugging-port，"
+            "按 UIA/OCR 方式填写。".format("/".join(str(p) for p in CDP_PORTS)))
+    for backend in backends:
         if backend == "ocr":
             break
         try:
@@ -6723,11 +6796,14 @@ def main() -> int:
     if "--no-clipboard" in argv or os.environ.get("AUTOFILL_NO_CLIPBOARD") == "1":
         DIRECT_INPUT_ONLY = True
     if "--help" in argv or "-h" in argv or "/?" in argv:
-        print("用法：auto_fill.exe [--gui | --cli] [--no-clipboard]")
+        print("用法：auto_fill.exe [--gui | --cli] [--no-clipboard] [--check-cdp]")
         print("  --gui           图形界面（默认）")
         print("  --cli           命令行模式，需要可用的控制台窗口")
         print("  --no-clipboard  不用剪贴板，改为逐字键入（默认粘贴，更快）")
+        print("  --check-cdp     只检查浏览器调试端口是否开着（高精度直写模式的前提）")
         return 0
+    if "--check-cdp" in argv or "--cdp-check" in argv:
+        return check_cdp_cli()
 
     init_log_file()
 
