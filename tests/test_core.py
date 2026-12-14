@@ -486,6 +486,49 @@ def test_locator_prefers_cdp_port():
         af._CDP_HINT_SHOWN[0] = saved[3]
 
 
+def test_force_ocr_mode():
+    """勾了“表单是小程序形式”就必须跳过 UIA/DevTools，直接 OCR。"""
+    saved = {"FORCE_OCR_MODE": af.FORCE_OCR_MODE,
+             "window_process_name": af.window_process_name,
+             "window_class_name": af.window_class_name,
+             "locate_fields_structured": af.locate_fields_structured,
+             "ocr_screen": af.ocr_screen,
+             "env_cache": dict(af._ENV_CACHE)}
+    struct_calls = []
+    try:
+        af._ENV_CACHE.clear()
+        af.window_process_name = lambda hwnd: "msedge.exe"
+        af.window_class_name = lambda hwnd: "Chrome_WidgetWin_1"
+
+        af.FORCE_OCR_MODE = False
+        af._ENV_CACHE.clear()
+        check("默认：浏览器走结构化模式",
+              af.current_environment()["mode"] == af.ENV_MODE_STRUCTURED)
+
+        af.FORCE_OCR_MODE = True
+        info = af.current_environment()
+        check("勾选小程序：强制 OCR 模式", info["mode"] == af.ENV_MODE_OCR_FIRST, info)
+        check("勾选小程序：标签标明手动指定", "手动指定" in info["label"], info["label"])
+        check("勾选小程序：不声明支持结构化", info["supports_structured"] is False, info)
+
+        def fake_struct(values, learned):
+            struct_calls.append(1)
+            return {}, ""
+
+        af.locate_fields_structured = fake_struct
+        af.ocr_screen = lambda: []
+        af.process_once({"qq": "123456789"}, 30, 20, {})
+        check("勾选小程序：process_once 不调用结构化定位", struct_calls == [], struct_calls)
+    finally:
+        af.FORCE_OCR_MODE = saved["FORCE_OCR_MODE"]
+        af.window_process_name = saved["window_process_name"]
+        af.window_class_name = saved["window_class_name"]
+        af.locate_fields_structured = saved["locate_fields_structured"]
+        af.ocr_screen = saved["ocr_screen"]
+        af._ENV_CACHE.clear()
+        af._ENV_CACHE.update(saved["env_cache"])
+
+
 def main():
     print("=" * 60)
     print("auto_fill 纯逻辑单元测试")
@@ -495,7 +538,7 @@ def main():
                  test_duplicate_box_rejected, test_helpers, test_direct_input,
                  test_qq_long_label_with_hint, test_structured_locator,
                  test_process_once_fallback_merge, test_environment_detection,
-                 test_memory_hot_path, test_locator_prefers_cdp_port):
+                 test_memory_hot_path, test_locator_prefers_cdp_port, test_force_ocr_mode):
         print("\n-- %s" % func.__name__)
         func()
     print("\n" + "=" * 60)

@@ -655,10 +655,15 @@ def gui_mode() -> int:
     # 写入方式：默认走剪贴板粘贴（最快）；勾选后全程不碰剪贴板，改用 SendInput 逐字键入。
     # 选项记在 settings.json 里，下次打开界面保持上次的选择。
     ui_settings = _load_ui_settings()
+    mini_program = tk.BooleanVar(value=bool(ui_settings.get("miniprogram", False)))
+    ttk.Checkbutton(left, text="即将填写的表单是小程序形式（选错会导致填写失败）",
+                    variable=mini_program).grid(
+        row=len(inputs) + 3, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
+
     no_clipboard = tk.BooleanVar(value=bool(ui_settings.get("no_clipboard", DIRECT_INPUT_ONLY)))
     ttk.Checkbutton(left, text="全程不碰剪贴板（逐字键入，中文可正常输入，稍慢）",
                     variable=no_clipboard).grid(
-        row=len(inputs) + 3, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
+        row=len(inputs) + 4, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
 
     # ---------------------------------------------------------------- 状态行
     status = tk.Label(root, text="", bg=BG, fg=ERR_COLOR, font=font_body,
@@ -788,10 +793,15 @@ def gui_mode() -> int:
         if not values:
             return
         # 勾选框决定写入通道：勾上就完全不碰剪贴板（SendInput 逐字键入）
-        global DIRECT_INPUT_ONLY
+        global DIRECT_INPUT_ONLY, FORCE_OCR_MODE
         DIRECT_INPUT_ONLY = bool(no_clipboard.get())
         if ui_settings.get("no_clipboard") != DIRECT_INPUT_ONLY:
             ui_settings["no_clipboard"] = DIRECT_INPUT_ONLY
+            _save_ui_settings(ui_settings)
+        # 勾选框决定定位策略：勾上就当作小程序页面，跳过 UIA/CDP，直接 OCR
+        FORCE_OCR_MODE = bool(mini_program.get())
+        if ui_settings.get("miniprogram") != FORCE_OCR_MODE:
+            ui_settings["miniprogram"] = FORCE_OCR_MODE
             _save_ui_settings(ui_settings)
         state["values"] = values
         state["running"] = True
@@ -962,7 +972,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 UI_SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")           # 界面选项记忆（勾选框）
@@ -990,6 +1000,11 @@ TYPE_INTERVAL = 0.004             # 逐字键入时每个字符之间的间隔�
 # 置 True 后完全不用剪贴板，改用 SendInput 逐字键入：
 # 由命令行 --no-clipboard 或环境变量 AUTOFILL_NO_CLIPBOARD=1 打开。
 DIRECT_INPUT_ONLY = False
+
+# 定位方式：用户明确勾了“表单是小程序形式”（或命令行 --miniprogram）时置 True。
+# 置 True 后 current_environment() 一律当成小程序处理：跳过 UIA/DevTools，
+# 直接走「位置记忆 → OCR」。选错了会退化成纯 OCR 估算，所以界面上标了警示语。
+FORCE_OCR_MODE = False
 PYAUTOGUI_PAUSE = 0.02            # pyautogui 每个动作之后的固定延迟（原本 0.1 秒，纯拖速度）
 CLIP_SENTINEL = "\u0001autofill-readback\u0001"   # 剪贴板哨兵：回读还是它 = Ctrl+C 没生效
 BOX_FOCUS_CHANGE_MIN = 45         # 边框颜色变化多少才算“焦点进框了”（RGB 单通道差，0~255）
@@ -4967,7 +4982,15 @@ def current_environment() -> dict:
         hwnd = int(ctypes.windll.user32.GetForegroundWindow())
     except Exception:
         hwnd = 0
-    return detect_target_environment(hwnd)
+    info = detect_target_environment(hwnd)
+    if FORCE_OCR_MODE:
+        # 用户指定了“小程序形式”：不再看进程名，直接按 OCR 模式走。
+        info = dict(info)
+        info["kind"] = ENV_MINIPROGRAM
+        info["label"] = "小程序（手动指定）"
+        info["mode"] = ENV_MODE_OCR_FIRST
+        info["supports_structured"] = False
+    return info
 
 
 def environment_mode_label(info: dict) -> str:
@@ -4983,7 +5006,10 @@ def log_environment(info=None) -> dict:
         log("  进程：{}，窗口类：{}".format(
             info.get("process"), info.get("class") or "未知"))
     if info.get("mode") == ENV_MODE_OCR_FIRST:
-        log("  小程序/客户端不暴露控件树，走「记忆位置优先、OCR 兜底」。")
+        if FORCE_OCR_MODE:
+            log("  已手动指定“小程序形式”：跳过 UIA 与 DevTools，直接走 OCR 识别。")
+        else:
+            log("  小程序/客户端不暴露控件树，走「记忆位置优先、OCR 兜底」。")
     else:
         log("  浏览器环境，走「UIA → DevTools → OCR」三级定位。")
     return info
@@ -6788,18 +6814,22 @@ def main() -> int:
     入口：默认走图形界面；加 --cli 才走命令行。
     这样双击 exe 一定会有窗口（tkinter 不依赖控制台），不会有“一闪而过”。
     """
-    global DIRECT_INPUT_ONLY
+    global DIRECT_INPUT_ONLY, FORCE_OCR_MODE
     argv = [a.lower() for a in sys.argv[1:]]
     force_gui = any(a in ("--gui", "/gui", "-g") for a in argv)
     force_cli = any(a in ("--cli", "/cli") for a in argv)
     # 完全不用剪贴板的写入模式：适合剪贴板被占用、或不想覆盖用户剪贴板内容的场景
     if "--no-clipboard" in argv or os.environ.get("AUTOFILL_NO_CLIPBOARD") == "1":
         DIRECT_INPUT_ONLY = True
+    # 手动指定“小程序形式”：跳过 UIA/DevTools，直接 OCR
+    if "--miniprogram" in argv or "--mini" in argv:
+        FORCE_OCR_MODE = True
     if "--help" in argv or "-h" in argv or "/?" in argv:
-        print("用法：auto_fill.exe [--gui | --cli] [--no-clipboard] [--check-cdp]")
+        print("用法：auto_fill.exe [--gui | --cli] [--no-clipboard] [--miniprogram] [--check-cdp]")
         print("  --gui           图形界面（默认）")
         print("  --cli           命令行模式，需要可用的控制台窗口")
         print("  --no-clipboard  不用剪贴板，改为逐字键入（默认粘贴，更快）")
+        print("  --miniprogram   表单是小程序形式：跳过 UIA/DevTools，直接 OCR（选错会填失败）")
         print("  --check-cdp     只检查浏览器调试端口是否开着（高精度直写模式的前提）")
         return 0
     if "--check-cdp" in argv or "--cdp-check" in argv:
