@@ -926,7 +926,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 LEARNED_LABELS_FILE = os.path.join(APP_DIR, "learned_labels.txt")   # 学习到的标签记忆
@@ -3765,6 +3765,9 @@ def _virtual_screen_origin():
 # 上一次识别用的二值化策略（供日志排查，也避免每轮都重复择优的开销决策）
 _LAST_OCR_STRATEGY = {"name": "", "theme": ""}
 _OCR_STRATEGY_CACHE = {"theme": None, "name": None}
+# 最近一次 OCR 结果缓存：提交按钮查找、补漏首轮直接复用，
+# 省掉整窗重新识别（一次约 1.5 秒）。页面没变化时这份结果依然有效。
+_OCR_CACHE = {"items": [], "time": 0.0, "rect": None}
 
 
 def ocr_screen(min_conf: int = 0, force_strategy=None, remember: bool = True,
@@ -3785,6 +3788,7 @@ def ocr_screen(min_conf: int = 0, force_strategy=None, remember: bool = True,
     省掉重复择优的开销（页面主题很少变）。
     fullscreen=True 时整屏截图而不是只截前台窗口——专门给 alert() 弹窗用。
     """
+    started = time.perf_counter()
     if fullscreen:
         image, window_rect = grab_fullscreen_image()
     else:
@@ -3887,7 +3891,31 @@ def ocr_screen(min_conf: int = 0, force_strategy=None, remember: bool = True,
             "block": block,
             "line": line,
         })
+    _OCR_CACHE["items"] = items
+    _OCR_CACHE["time"] = time.time()
+    _OCR_CACHE["rect"] = tuple(window_rect)
+    _console_debug("OCR 用时 %.2f 秒（%d 个词条，策略 %s）" % (
+        time.perf_counter() - started, len(items), strategy_name))
     return items
+
+
+def ocr_recent(max_age: float = 6.0):
+    """
+    返回最近一次 OCR 的结果（只在足够新时返回，否则返回空列表）。
+    用途：提交按钮查找、补漏扫描首轮直接复用主循环那次识别，省掉整窗重识别。
+    """
+    try:
+        if _OCR_CACHE["items"] and (time.time() - _OCR_CACHE["time"]) <= max_age:
+            return list(_OCR_CACHE["items"])
+    except Exception:
+        pass
+    return []
+
+
+def invalidate_ocr_cache() -> None:
+    """页面内容变化后主动作废缓存（例如刚填完一个字段、刚切过页面）。"""
+    _OCR_CACHE["items"] = []
+    _OCR_CACHE["time"] = 0.0
 
 
 # =====================================================================
@@ -4705,6 +4733,308 @@ def cdp_locate_fields(values: dict, learned: dict, title_hint: str = ""):
             log("  已通过 DevTools 协议读取页面（端口 {}，标签页「{}」）".format(port, title))
             return fields, accepted
     return {}, []
+
+
+# =====================================================================
+# 第 8.7 节：目标环境识别（浏览器 / 小程序 / 桌面客户端）
+# =====================================================================
+
+ENV_BROWSER = "browser"
+ENV_MINIPROGRAM = "miniprogram"
+ENV_CLIENT = "client"
+ENV_UNKNOWN = "unknown"
+
+ENV_MODE_STRUCTURED = "structured"      # UIA -> CDP -> OCR 三级
+ENV_MODE_OCR_FIRST = "ocr_first"        # 记忆热路径 -> OCR（小程序拿不到控件）
+
+# 浏览器：Chromium / Gecko 系，UIA 能读到控件、CDP 有戏
+BROWSER_PROCESSES = frozenset([
+    "msedge.exe", "chrome.exe", "firefox.exe", "chromium.exe", "brave.exe",
+    "opera.exe", "vivaldi.exe", "360se.exe", "360chrome.exe", "qqbrowser.exe",
+    "sogouexplorer.exe", "liebao.exe", "maxthon.exe",
+])
+# 微信/企业微信：小程序与外链都在内嵌 Chromium 里，不开无障碍树、不暴露调试端口。
+# 注意微信 4.x 的主进程叫 weixin.exe，3.x 叫 wechat.exe，两个都要认。
+MINIPROGRAM_PROCESSES = frozenset([
+    "wechatappex.exe", "weixin.exe", "wechat.exe", "wxwork.exe",
+])
+# 桌面客户端（Electron）：同样是内嵌 Chromium
+CLIENT_PROCESSES = frozenset([
+    "腾讯文档.exe", "tencentdocs.exe", "tencent-docs.exe",
+    "tim.exe", "dingtalk.exe", "feishu.exe", "lark.exe", "wps.exe",
+])
+
+_ENV_CACHE = {"hwnd": 0, "info": None}
+
+
+def window_process_name(hwnd: int) -> str:
+    """取窗口所属进程的文件名（小写）；读不到时返回空串。"""
+    if not _IS_WINDOWS or not hwnd:
+        return ""
+    try:
+        pid = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("读取进程名失败：%r" % (exc,))
+    return ""
+
+
+def window_class_name(hwnd: int) -> str:
+    """取窗口类名（Chromium 系都是 Chrome_WidgetWin_0/1）。"""
+    if not _IS_WINDOWS or not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        if ctypes.windll.user32.GetClassNameW(int(hwnd), buf, 256):
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def detect_target_environment(hwnd=None) -> dict:
+    """
+    判断当前目标是什么运行环境，决定用哪种定位策略：
+        browser   -> 浏览器网页，走 UIA -> CDP -> OCR 三级（结构化优先）
+        miniprogram / client -> 小程序或 Electron 客户端，走 记忆热路径 -> OCR
+    只做一次进程名 + 类名查询（毫秒级），不进 UIA、不截图。
+    """
+    if not hwnd:
+        try:
+            hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+        except Exception:
+            hwnd = 0
+    cached = _ENV_CACHE.get("info")
+    if cached and _ENV_CACHE.get("hwnd") == hwnd:
+        return dict(cached)
+
+    process = window_process_name(hwnd)
+    klass = window_class_name(hwnd)
+    if process in MINIPROGRAM_PROCESSES:
+        kind = ENV_MINIPROGRAM
+        if process == "wechatappex.exe":
+            label = "微信小程序容器"
+        elif process == "wxwork.exe":
+            label = "企业微信容器"
+        else:
+            label = "微信内置浏览器"
+        mode = ENV_MODE_OCR_FIRST
+    elif process in CLIENT_PROCESSES:
+        kind = ENV_CLIENT
+        label = "桌面客户端（Electron）"
+        mode = ENV_MODE_OCR_FIRST
+    elif process in BROWSER_PROCESSES:
+        kind = ENV_BROWSER
+        label = "浏览器网页"
+        mode = ENV_MODE_STRUCTURED
+    elif klass.startswith("Chrome_WidgetWin"):
+        # 进程名认不出但窗口是 Chromium 系：按结构化模式试一遍，失败会自动回落 OCR
+        kind = ENV_UNKNOWN
+        label = "Chromium 内核窗口"
+        mode = ENV_MODE_STRUCTURED
+    else:
+        kind = ENV_UNKNOWN
+        label = "未知窗口"
+        mode = ENV_MODE_STRUCTURED
+
+    info = {
+        "kind": kind,
+        "process": process,
+        "class": klass,
+        "label": label,
+        "mode": mode,
+        "supports_structured": mode == ENV_MODE_STRUCTURED,
+    }
+    _ENV_CACHE["hwnd"] = hwnd
+    _ENV_CACHE["info"] = dict(info)
+    return info
+
+
+def current_environment() -> dict:
+    """当前前台窗口的运行环境（带缓存，主循环重试时不会反复查进程）。"""
+    try:
+        hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        hwnd = 0
+    return detect_target_environment(hwnd)
+
+
+def environment_mode_label(info: dict) -> str:
+    return "OCR 模式" if info.get("mode") == ENV_MODE_OCR_FIRST else "结构化模式"
+
+
+def log_environment(info=None) -> dict:
+    """输出一行环境结论，形如「检测到：微信小程序容器（OCR 模式）」。"""
+    info = info or current_environment()
+    log_ok("检测到：{}（{}）".format(info.get("label", "未知窗口"),
+                                    environment_mode_label(info)))
+    if info.get("process"):
+        log("  进程：{}，窗口类：{}".format(
+            info.get("process"), info.get("class") or "未知"))
+    if info.get("mode") == ENV_MODE_OCR_FIRST:
+        log("  小程序/客户端不暴露控件树，走「记忆位置优先、OCR 兜底」。")
+    else:
+        log("  浏览器环境，走「UIA → DevTools → OCR」三级定位。")
+    return info
+
+
+# =====================================================================
+# 第 8.8 节：填写位置记忆（小程序 / 客户端的热路径）
+# =====================================================================
+
+FIELD_MEMORY_FILE = os.path.join(APP_DIR, "field_memory.json")
+MEMORY_MAX_AGE_DAYS = 30        # 超过这个天数的记忆不再直接使用（页面大概改版了）
+MEMORY_SIZE_TOLERANCE = 0.08    # 窗口尺寸变化超过 8% 视为换了布局
+_MEMORY_CACHE = {"data": None}
+
+
+def _load_field_memory() -> dict:
+    """读取位置记忆；文件损坏时当作空记忆，不影响主流程。"""
+    if _MEMORY_CACHE["data"] is not None:
+        return _MEMORY_CACHE["data"]
+    data = {"version": 1, "pages": {}}
+    try:
+        if os.path.exists(FIELD_MEMORY_FILE):
+            with open(FIELD_MEMORY_FILE, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+            if isinstance(raw, dict) and isinstance(raw.get("pages"), dict):
+                data = raw
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("读取位置记忆失败：%r" % (exc,))
+    _MEMORY_CACHE["data"] = data
+    return data
+
+
+def _save_field_memory(data: dict) -> None:
+    try:
+        with open(FIELD_MEMORY_FILE, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("写入位置记忆失败：%r" % (exc,))
+
+
+def memory_key(env: dict, rect) -> str:
+    """记忆键：同一程序、同一环境下，窗口尺寸相近才算同一个页面。"""
+    width = int(rect[2] - rect[0]) if rect else 0
+    height = int(rect[3] - rect[1]) if rect else 0
+    return "{}|{}|{}x{}".format(
+        env.get("process") or env.get("kind") or "unknown",
+        env.get("kind") or "unknown", width, height)
+
+
+def remember_field_boxes(env: dict, rect, fields: dict) -> None:
+    """把本次成功的字段位置按窗口比例存起来，下次优先按记忆填写。"""
+    if not rect or not fields:
+        return
+    width = float(rect[2] - rect[0])
+    height = float(rect[3] - rect[1])
+    if width <= 0 or height <= 0:
+        return
+    entries = {}
+    for field, info in fields.items():
+        box = info.get("box") or ()
+        if len(box) < 2:
+            continue
+        entries[str(field)] = {
+            "cx": round((float(box[0]) - rect[0]) / width, 5),
+            "cy": round((float(box[1]) - rect[1]) / height, 5),
+            "w": round(float(box[2] if len(box) > 2 else 600) / width, 5),
+            "h": round(float(box[3] if len(box) > 3 else 44) / height, 5),
+        }
+    if not entries:
+        return
+    data = _load_field_memory()
+    data.setdefault("pages", {})[memory_key(env, rect)] = {
+        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "window": [int(width), int(height)],
+        "fields": entries,
+    }
+    _save_field_memory(data)
+    _console_debug("已记录位置记忆：%s（%d 个字段）" % (memory_key(env, rect), len(entries)))
+
+
+def locate_fields_from_memory(env: dict, rect, values: dict) -> dict:
+    """
+    按记忆直接构造字段（不截图、不 OCR）。只有同时满足下面几条才采用：
+        - 是 OCR 优先的环境（小程序 / 客户端）
+        - 记忆存在且未过期
+        - 窗口尺寸与记忆时相差不超过 8%
+        - 本次要填的字段在记忆里都有
+    任何一条不满足都返回空字典，由调用方走正常识别。
+    """
+    if env.get("mode") != ENV_MODE_OCR_FIRST or not rect:
+        return {}
+    data = _load_field_memory()
+    entry = (data.get("pages") or {}).get(memory_key(env, rect))
+    if not entry:
+        return {}
+    try:
+        saved_at = time.mktime(time.strptime(entry.get("saved_at", ""), "%Y-%m-%d %H:%M:%S"))
+        if (time.time() - saved_at) > MEMORY_MAX_AGE_DAYS * 86400:
+            return {}
+    except Exception:
+        pass
+    width = float(rect[2] - rect[0])
+    height = float(rect[3] - rect[1])
+    if width <= 0 or height <= 0:
+        return {}
+    saved_window = entry.get("window") or [0, 0]
+    try:
+        if (abs(float(saved_window[0]) - width) / max(width, 1.0) > MEMORY_SIZE_TOLERANCE or
+                abs(float(saved_window[1]) - height) / max(height, 1.0) > MEMORY_SIZE_TOLERANCE):
+            return {}
+    except Exception:
+        return {}
+
+    fields = {}
+    for field in FIELD_ORDER:
+        if not values.get(field):
+            continue
+        record = (entry.get("fields") or {}).get(field)
+        if not record:
+            return {}
+        try:
+            cx = rect[0] + float(record["cx"]) * width
+            cy = rect[1] + float(record["cy"]) * height
+            bw = float(record.get("w", 0.5)) * width
+            bh = float(record.get("h", 0.04)) * height
+        except Exception:
+            return {}
+        fields[field] = {
+            "label": {"text": "记忆位置", "x": int(cx - bw / 2),
+                      "y": int(cy - bh / 2 - 22), "w": int(bw), "h": 20, "conf": 0},
+            "box": (int(cx), int(cy), max(int(bw), 80), max(int(bh), 24)),
+            "strategy": "MEMORY",
+        }
+    if not fields:
+        return {}
+    if len(fields) != len([f for f in FIELD_ORDER if values.get(f)]):
+        return {}
+    return fields
+
+
+def forget_field_boxes(env: dict, rect) -> None:
+    """记忆校验失败时作废这一页的记忆（页面大概改版了）。"""
+    data = _load_field_memory()
+    pages = data.get("pages") or {}
+    key = memory_key(env, rect)
+    if key in pages:
+        pages.pop(key, None)
+        _save_field_memory(data)
+        log_warn("  已作废这一页的位置记忆（页面布局可能变了），下次重新识别。")
 
 
 def locate_fields_structured(values: dict, learned: dict):
@@ -5627,7 +5957,11 @@ def patch_missing_fields(values: dict, filled: set, offset_xy: int, learned: dic
         log("  第 {} 轮补漏，待补字段：{}".format(
             round_index, "、".join(FIELD_TITLE[f] for f in pending)))
 
-        ocr_items = ocr_screen()
+        # 第一轮直接复用主循环刚识别的那份结果（页面这时还没变），省一次整窗 OCR；
+        # 后续轮次因为刚填过字段、页面已变化，必须重新识别。
+        ocr_items = ocr_recent(8.0) if round_index == 1 else []
+        if not ocr_items:
+            ocr_items = ocr_screen()
         if not ocr_items:
             log_warn("  补漏扫描未获取到 OCR 结果，稍后重试。")
             time.sleep(0.3)
@@ -5678,6 +6012,7 @@ def patch_missing_fields(values: dict, filled: set, offset_xy: int, learned: dic
                                   values[field], label_item["text"], prepared=True):
                     filled.add(field)
                     patched_this_round = True
+                    invalidate_ocr_cache()      # 刚写入了内容，下一轮必须重新识别
                 else:
                     log_warn("  补漏填写未通过校验，稍后重试。")
             except pyautogui.FailSafeException:
@@ -5974,7 +6309,11 @@ def submit_form(missing_fields=None, learned=None) -> bool:
     """
     log_step("[提交] 正在查找提交按钮")
     _LAST_ALERT_MISSING_FIELDS[:] = []          # 每次提交都重新判定，不带上一轮的旧结论
-    ocr_items = ocr_screen(min_conf=10)
+    # 主循环刚识别过的结果如果还够新就直接复用（按钮文字不随填写变化），
+    # 省掉一次整窗识别；缓存过期或没有缓存时才重新截屏。
+    ocr_items = [item for item in ocr_recent(10.0) if item.get("conf", 0) >= 10]
+    if not ocr_items:
+        ocr_items = ocr_screen(min_conf=10)
 
     target = None
     source = ""
@@ -6097,13 +6436,35 @@ def process_once(values: dict, offset_xy: int, dup_dist: int, learned: dict, ord
     返回 (是否成功, 已填写字段集合)
     """
     active = [f for f in FIELD_ORDER if values.get(f)]
+    env = current_environment()
+    window_rect = get_active_window_rect()
+
+    # 小程序 / Electron 客户端：页面在别人的 Chromium 容器里，既不暴露控件树、
+    # 也没有调试端口，只能靠 OCR。但这类窗口尺寸和布局都固定，
+    # 所以先试“上次成功记下的位置”——命中就是零识别、亚秒级完成。
+    if env.get("mode") == ENV_MODE_OCR_FIRST:
+        memo = locate_fields_from_memory(env, window_rect, values)
+        if memo:
+            log("  记忆命中（{}）：按上次位置直接填写，跳过识别。".format(
+                env.get("label", "本页")))
+            filled = fill_fields(memo, values, order, boxes_baseline=len(memo))
+            if all(field in filled for field in active):
+                return True, filled
+            # 记忆点空了说明页面布局变了，作废后老老实实走一遍识别
+            log_warn("  记忆位置未通过回读校验，作废并重新识别。")
+            forget_field_boxes(env, window_rect)
+            invalidate_ocr_cache()
+
     # 先试结构化后端：UIA 能读到控件名称和精确矩形时，一步就能把“哪个框是哪个字段”确定下来，
     # 既不用猜标签、也不用估偏移，是所有方式里最稳的。读不到再走下面的 OCR 几何法。
-    try:
-        struct_fields, backend = locate_fields_structured(values, learned)
-    except Exception as exc:                    # noqa: BLE001
-        _console_debug("结构化定位失败，改用 OCR：%r" % (exc,))
-        struct_fields, backend = {}, ""
+    # 只对浏览器环境尝试：小程序/客户端本来就拿不到控件，走一遍纯属白等。
+    struct_fields, backend = {}, ""
+    if env.get("mode") == ENV_MODE_STRUCTURED:
+        try:
+            struct_fields, backend = locate_fields_structured(values, learned)
+        except Exception as exc:                # noqa: BLE001
+            _console_debug("结构化定位失败，改用 OCR：%r" % (exc,))
+            struct_fields, backend = {}, ""
     if struct_fields and all(field in struct_fields for field in active):
         log_ok("字段定位成功（{} 结构化读取，{} 个字段）：{}".format(
             backend.upper(), len(struct_fields),
@@ -6156,7 +6517,13 @@ def process_once(values: dict, offset_xy: int, dup_dist: int, learned: dict, ord
         log_warn("  本轮未定位到：{}（本轮不填写，避免填错框）".format("、".join(missing)))
         return False, set()
     log_ok("字段定位成功：{} 全部命中".format("、".join(FIELD_TITLE[f] for f in active)))
-    return _fill_located_fields(fields, values, order, boxes_baseline=len(detected))
+    ok, filled = _fill_located_fields(fields, values, order, boxes_baseline=len(detected))
+    # 本次识别填成功了：把位置记下来，下次同类环境直接走热路径。
+    # 只在“全部字段都通过回读校验”时才记，半吊子的位置宁可下次重新识别。
+    if ok and filled and all(field in filled for field in active) \
+            and env.get("mode") == ENV_MODE_OCR_FIRST:
+        remember_field_boxes(env, window_rect, fields)
+    return ok, filled
 
 
 def _fill_located_fields(fields: dict, values: dict, order, boxes_baseline: int):
@@ -6233,6 +6600,8 @@ def run_automation(values: dict, tesseract_path: str, order=None, auto_submit=No
         return
 
     log("开始识别当前前台窗口...")
+    log_environment()
+    invalidate_ocr_cache()          # 新一次运行，旧缓存一律作废
     filled = set()
     success = False
     for attempt in range(1, RETRY_LIMIT + 1):

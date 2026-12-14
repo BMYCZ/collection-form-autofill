@@ -364,6 +364,57 @@ def test_process_once_fallback_merge():
     check("boxes_baseline 用几何框数量", seen.get("baseline") == 1, seen.get("baseline"))
 
 
+def test_environment_detection():
+    info = af.detect_target_environment(0)
+    check("环境识别：返回四要素",
+          all(key in info for key in ("kind", "label", "mode", "process")), info)
+    check("环境识别：未知窗口回落结构化模式", info["mode"] == af.ENV_MODE_STRUCTURED, info)
+    check("环境识别：OCR 模式的中文说明",
+          af.environment_mode_label({"mode": af.ENV_MODE_OCR_FIRST}) == "OCR 模式")
+    # 直接验证分类表：不改动系统状态，只查表
+    check("环境识别：微信容器走 OCR 模式",
+          "wechatappex.exe" in af.MINIPROGRAM_PROCESSES)
+    check("环境识别：Edge 属于浏览器", "msedge.exe" in af.BROWSER_PROCESSES)
+
+
+def test_memory_hot_path():
+    import tempfile
+    env = {"kind": "miniprogram", "process": "wechatappex.exe",
+           "mode": "ocr_first", "label": "微信小程序容器"}
+    rect = (100, 200, 1100, 900)            # 1000 x 700 的窗口
+    fields = {"qq": {"box": (600, 400, 800, 40)},
+              "realname": {"box": (600, 500, 800, 40)}}
+    values = {"qq": "10001", "realname": "张三"}
+    tmp = os.path.join(tempfile.gettempdir(), "_af_mem_test.json")
+    saved_file = af.FIELD_MEMORY_FILE
+    try:
+        af.FIELD_MEMORY_FILE = tmp
+        af._MEMORY_CACHE["data"] = None
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        af.remember_field_boxes(env, rect, fields)
+        got = af.locate_fields_from_memory(env, rect, values)
+        check("记忆热路径：字段全部还原", set(got) == {"qq", "realname"}, list(got))
+        check("记忆热路径：坐标按比例还原",
+              abs(got["qq"]["box"][0] - 600) <= 2 and abs(got["qq"]["box"][1] - 400) <= 2,
+              got["qq"]["box"])
+        check("记忆热路径：多要一个字段时拒绝使用",
+              af.locate_fields_from_memory(env, rect, {"qq": "1", "phone": "1"}) == {})
+        check("记忆热路径：窗口尺寸变化过大时拒绝",
+              af.locate_fields_from_memory(env, (0, 0, 1400, 900), values) == {})
+        check("记忆热路径：浏览器环境不使用记忆",
+              af.locate_fields_from_memory(dict(env, mode=af.ENV_MODE_STRUCTURED),
+                                           rect, values) == {})
+        af.forget_field_boxes(env, rect)
+        check("记忆热路径：作废后不再命中",
+              af.locate_fields_from_memory(env, rect, values) == {})
+    finally:
+        af.FIELD_MEMORY_FILE = saved_file
+        af._MEMORY_CACHE["data"] = None
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def main():
     print("=" * 60)
     print("auto_fill 纯逻辑单元测试")
@@ -372,7 +423,8 @@ def main():
                  test_find_label_five_fields, test_used_words_not_reused,
                  test_duplicate_box_rejected, test_helpers, test_direct_input,
                  test_qq_long_label_with_hint, test_structured_locator,
-                 test_process_once_fallback_merge):
+                 test_process_once_fallback_merge, test_environment_detection,
+                 test_memory_hot_path):
         print("\n-- %s" % func.__name__)
         func()
     print("\n" + "=" * 60)

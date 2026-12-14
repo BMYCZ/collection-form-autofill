@@ -37,3 +37,6 @@ autofill_console.log
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 用户解压出来的成品目录，不入库
+腾讯文档收集表自动填写工具-v*-win64/
