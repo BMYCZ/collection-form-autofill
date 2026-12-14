@@ -42,3 +42,7 @@ settings.json
 field_memory.json
 tess_*
 *.tsv
+
+# ---- 安装器内置 OCR 负载（从本机 Tesseract 复制，体积大，不入库）----
+installer/payload/
+installer/output/

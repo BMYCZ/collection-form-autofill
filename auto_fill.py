@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-腾讯文档收集表自动填写工具  auto_fill.py
+收集表自动填写工具  auto_fill.py
 ================================================================
 一个基于 OCR + 模拟输入的单文件 Windows 桌面自动化工具：
-识别当前前台窗口中的腾讯文档收集表，自动填写 QQ 号 / 姓名(CN) / 手机号并提交。
+识别当前前台窗口中的在线收集表，自动填写 QQ 号 / 姓名(CN) / 手机号并提交。
 
 主要功能
     1. 环境检测：系统版本 / Tesseract 是否存在 / chi_sim 语言包 / 管理员权限 / 屏幕缩放
@@ -204,7 +204,7 @@ def _tune_console() -> None:
     except Exception:
         pass
     try:
-        kernel32.SetConsoleTitleW("腾讯文档收集表自动填写工具")
+        kernel32.SetConsoleTitleW("收集表自动填写工具")
     except Exception:
         pass
     try:
@@ -264,7 +264,7 @@ def _relaunch_with_console() -> bool:
             handle.write(
                 "@echo off\r\n"
                 "chcp 65001 >nul\r\n"
-                "title 腾讯文档收集表自动填写工具\r\n"
+                "title 收集表自动填写工具\r\n"
                 'cd /d "{}"\r\n'.format(APP_DIR) +
                 '"{}"\r\n'.format(exe_path) +
                 "echo.\r\n"
@@ -699,6 +699,9 @@ def gui_mode() -> int:
              font=font_title).pack(anchor="w")
     tk.Label(title_col, text="作者 沐风BG4LCN    Q 1796824384    仅供学习交流，禁止商业活动",
              bg=WHITE, fg=SUB, font=font_small).pack(anchor="w", pady=(px(3), 0))
+    # 最容易踩的坑放在主页最显眼处：切窗口这一步没人提醒就一定会忘
+    tk.Label(title_col, text="开始任务后请迅速将活动窗口切换为收集表所在窗口",
+             bg=WHITE, fg=ACCENT, font=font_small).pack(anchor="w", pady=(px(2), 0))
     tk.Label(title_row, text="v" + APP_VERSION, bg=WHITE, fg=ACCENT,
              font=font_bold).pack(side="right", anchor="n")
     tk.Frame(root, bg=LINE, height=1).pack(fill="x")
@@ -784,7 +787,6 @@ def gui_mode() -> int:
     log_box.tag_configure("field", foreground="#6b3fa0")
     log_box.tag_configure("dim", foreground="#9aa3af")
     log_box.tag_configure("info", foreground=LOG_FG)
-    log_box.tag_configure("whale", foreground=ACCENT)
     log_box.configure(state="disabled")
 
     _ANSI_RE = None
@@ -944,9 +946,6 @@ def gui_mode() -> int:
                                 parent_bg=WHITE, radius=px(9),
                                 padx=px(18), pady=px(9), state="disabled")
     stop_button.pack(side="left", padx=px(10))
-    tk.Label(btn_holder, text="倒计时结束前请切到收集表页面；鼠标甩到左上角可中断",
-             bg=WHITE, fg=SUB, font=font_small).pack(side="left", padx=(px(12), 0))
-
     def on_close():
         if state["running"] and not messagebox.askokcancel(
                 "确认退出", "自动填写正在执行，确定要退出吗？"):
@@ -969,6 +968,18 @@ def gui_mode() -> int:
         except Exception:
             pass
     fit_window_to_content(root, win_w, win_h, screen_w, screen_h)
+    def startup_environment_check():
+        """启动后先体检一次：依赖、OCR、后端输入接口有问题就在日志里标红。"""
+        global _GUI_APPEND
+        _GUI_APPEND = gui_log
+        try:
+            audit_runtime_environment()
+        except Exception as exc:              # noqa: BLE001 - 自检本身不能把界面拖崩
+            log_err("环境自检出错：{}".format(exc))
+        finally:
+            _GUI_APPEND = None
+
+    threading.Thread(target=startup_environment_check, daemon=True).start()
     _console_debug("界面构建完成，进入 mainloop")
     try:
         root.mainloop()
@@ -1062,8 +1073,8 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
-APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.9"
+APP_NAME = "收集表自动填写工具"
+APP_VERSION = "1.2.0"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 UI_SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")           # 界面选项记忆（勾选框）
@@ -1232,7 +1243,7 @@ WRONG_WINDOW_KEYWORDS = [
     "命令提示符", "命令符", "powershell", "windows terminal", "cmd.exe", "conhost",
     "visual studio", "code.exe", "pycharm", "sublime", "notepad", "记事本",
     "autofill", "auto_fill",
-    # 本程序自己的窗口也在这里拦：以前只认英文名，中文标题「腾讯文档收集表自动填写工具」
+    # 本程序自己的窗口也在这里拦：以前只认英文名，中文标题「收集表自动填写工具」
     # 不在名单里，于是“没切到浏览器”时会被放行，接着就在自己的界面上空转识别（既慢又白跑）。
     "自动填写工具", "自动填写",
 ]
@@ -1385,260 +1396,6 @@ def log_title(message: str) -> None:
     log("=" * 64)
     log(colorize(message, ANSI_CYAN))
     log("=" * 64)
-
-
-# =====================================================================
-# 第 3.5 节：鲸鱼娘形象（界面吉祥物 / 程序图标）
-#     形象用 PIL 现画，不依赖任何外部图片文件；也支持用户放自己的图。
-# =====================================================================
-
-WHALE_BLUE = (77, 107, 254)          # 主体蓝
-WHALE_DARK = (30, 45, 90)            # 眼睛/嘴巴
-WHALE_BLUSH = (255, 168, 190)        # 腮红
-WHALE_FACE = (255, 255, 255)         # 鲸鱼本体（白鲸蓝底）
-
-# 允许用户放自定义形象：把 png/gif 放到 exe 同目录的 whale 文件夹即可
-# 随程序打包的内置形象资源目录（PyInstaller 打包后位于 _MEIPASS 下）
-BUNDLED_ASSET_DIR = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "assets")
-
-# 用户可把自定义形象图片放进这些目录之一（任选，放哪个都认）
-WHALE_CUSTOM_DIRS = [os.path.join(APP_DIR, name) for name in ("whale", "mascot", "形象")]
-WHALE_CUSTOM_DIR = WHALE_CUSTOM_DIRS[0]      # 兼容旧引用
-WHALE_BOX = 132                               # 界面里吉祥物卡片宽（设计像素）
-WHALE_BOX_H = 176                             # 吉祥物卡片高（竖版，立绘不被截头）
-
-
-# 鲸鱼娘台词（按 DeepSeek娘/小鲸鲸人设：热情话多、爱帮忙、元气服务型；
-# 遇到问题会短暂「CPU 过载」，但马上重新上线）
-MASCOT_LINES = {
-    "idle": ["我是你的鲸鱼娘，随时待命！", "填表这种小事，包在我身上！",
-             "准备好了就点开始吧～", "今天也要元气满满地干活！"],
-    "running": ["开始识别页面，稍等一下…", "正在定位输入框，交给我！",
-                "写进去啦，再核对一遍～", "认真工作中，别急哦"],
-    "ok": ["全部搞定，收工！", "填完啦，检查一遍再提交哦～", "顺利完成，还有别的活吗？"],
-    "warn": ["嗯…这里好像有点问题", "没找到目标，让我再看看", "等一下，我重新定位"],
-    "error": ["哎呀，卡住了…让我重启一下思路", "CPU 过载！稍等，马上回来",
-              "这个页面有点难对付，再试一次"],
-}
-
-
-def mascot_line(kind: str = "idle") -> str:
-    """取一句台词（按类型轮换，不会每次都一样）。"""
-    import random as _random
-    pool = MASCOT_LINES.get(kind) or MASCOT_LINES["idle"]
-    return _random.choice(pool)
-
-
-def draw_whale(size: int = 512, blink: bool = False, background=None,
-               body=WHALE_FACE, round_bg: bool = True):
-    """
-    画一只 DSH 鲸鱼娘（PIL 实现，无外部依赖）。
-
-    造型要点（反复调整后定稿）：圆头短身的白鲸，朝左前倾；
-    尾鳍只在右侧上下两片，背鳍小而靠后，胸鳍在左下；
-    加上腮红、轻量微笑与头顶三个泡泡，blink=True 时闭眼用于眨眼动画。
-    返回 RGBA 的 PIL.Image。
-    """
-    S = max(int(size), 16)
-    # PIL 是延迟导入的（见 import_runtime_dependencies），这里按需取用
-    from PIL import Image as _Image
-    from PIL import ImageDraw as _ImageDraw
-    img = _Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    d = _ImageDraw.Draw(img)
-
-    if background:
-        pad = int(S * 0.03)
-        if round_bg:
-            d.rounded_rectangle([pad, pad, S - pad, S - pad], radius=int(S * 0.23),
-                                fill=background)
-        else:
-            d.ellipse([pad, pad, S - pad, S - pad], fill=background)
-
-    cx, cy = S * 0.485, S * 0.575
-    bw, bh = S * 0.335, S * 0.205          # 扁宽的椭圆身体，像鲸鱼不像鱼
-
-    # 尾鳍：右侧上下两片
-    tx, ty = cx + bw * 0.85, cy
-    d.polygon([(tx, ty - S * 0.010), (tx + S * 0.155, ty - S * 0.150),
-               (tx + S * 0.055, ty + S * 0.010)], fill=body)
-    d.polygon([(tx, ty + S * 0.010), (tx + S * 0.160, ty + S * 0.155),
-               (tx + S * 0.055, ty - S * 0.010)], fill=body)
-
-    # 背鳍：小且靠后
-    d.polygon([(cx + bw * 0.10, cy - bh * 0.92), (cx + bw * 0.45, cy - bh * 0.80),
-               (cx + bw * 0.24, cy - bh * 1.42)], fill=body)
-
-    # 身体
-    d.ellipse([cx - bw, cy - bh, cx + bw, cy + bh], fill=body)
-
-    # 胸鳍：左下一片
-    d.polygon([(cx - bw * 0.28, cy + bh * 0.55), (cx - bw * 0.82, cy + bh * 1.28),
-               (cx - bw * 0.02, cy + bh * 0.86)], fill=body)
-
-    # 眼睛 / 眨眼
-    ex, ey = cx - bw * 0.48, cy - bh * 0.16
-    er = S * 0.045
-    if blink:
-        d.line([(ex - er, ey), (ex + er, ey)], fill=WHALE_DARK, width=max(2, int(S * 0.020)))
-    else:
-        d.ellipse([ex - er, ey - er, ex + er, ey + er], fill=WHALE_DARK)
-        d.ellipse([ex - er * 0.42, ey - er * 0.74, ex + er * 0.16, ey - er * 0.06],
-                  fill=(255, 255, 255))
-
-    # 腮红
-    bx, by = cx - bw * 0.66, cy + bh * 0.42
-    d.ellipse([bx - S * 0.050, by - S * 0.026, bx + S * 0.050, by + S * 0.026],
-              fill=WHALE_BLUSH)
-
-    # 微笑：一小段克制弧线
-    d.arc([ex - S * 0.055, ey + S * 0.055, ex + S * 0.115, ey + S * 0.150],
-          start=20, end=95, fill=WHALE_DARK, width=max(2, int(S * 0.017)))
-
-    # 头顶泡泡（水花）
-    for (dx, dy, r) in ((-0.10, -1.45, 0.024), (0.02, -1.62, 0.032), (0.15, -1.44, 0.022)):
-        px, py, pr = cx + S * dx, cy + S * dy * 0.30, S * r
-        d.ellipse([px - pr, py - pr, px + pr, py + pr], fill=body)
-    return img
-
-
-def mascot_tile(image, box: int = 132, box_h: int = None, card_bg=(246, 248, 255),
-                radius_ratio: float = 0.16, pad_ratio: float = 0.05):
-    """
-    把任意图片整理成界面里的吉祥物，返回 RGBA —— 用户丢什么图进来都好看。
-
-    自动分两种情况处理（不需要用户设置）：
-      A) 透明底立绘：只裁掉透明边并等比缩放，不加边框 —— 角色直接坐在深色界面上
-      B) 不透明照片 / 白底图：裁掉四周纯白留白，再套圆角卡片 + 淡描边，
-         这样白底不会显得突兀（实测：赛璐璐立绘和实拍图都能贴合）
-    """
-    try:
-        from PIL import Image as _Image
-        from PIL import ImageDraw as _ImageDraw
-        import numpy as _np
-    except Exception:
-        return None
-    image = image.convert("RGBA")
-    w, h = image.size
-    if w < 2 or h < 2:
-        return image
-
-    arr_a = _np.array(image.getchannel("A"))
-    has_alpha = arr_a.min() < 240
-    transparent_ratio = float((arr_a < 240).mean())
-
-    # 裁掉四周空白
-    gray = _np.array(image.convert("L"))
-    mask = (arr_a > 12) if has_alpha else (gray < 244)
-    rows = _np.where(mask.any(axis=1))[0]
-    cols = _np.where(mask.any(axis=0))[0]
-    if len(rows) and len(cols):
-        pad = 2
-        image = image.crop((max(int(cols[0]) - pad, 0), max(int(rows[0]) - pad, 0),
-                            min(int(cols[-1]) + 1 + pad, w), min(int(rows[-1]) + 1 + pad, h)))
-
-    # 宽幅长条（比如把多个人物拼在一张的图）只取最左边一个，避免挤成一团
-    if image.width > image.height * 2.5:
-        image = image.crop((0, 0, image.height, image.height))
-
-    box_h = box_h or box
-    # 等比缩放进 box x box_h
-    w, h = image.size
-    ratio = min(box / w, box_h / h)
-    image = image.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), _Image.LANCZOS)
-    canvas = _Image.new("RGBA", (box, box_h), (0, 0, 0, 0))
-    canvas.paste(image, ((box - image.width) // 2, (box_h - image.height) // 2), image)
-
-    if has_alpha and transparent_ratio > 0.15:
-        return canvas                     # 透明底立绘：直接融入界面
-
-    # 不透明图：做成一张「有意装裱」的浅色卡片（相框感），
-    # 而不是把它裁成圆角再露出深色底 —— 后者看起来像没抠干净（实测对比过）。
-    pad = int(min(box, box_h) * pad_ratio)
-    inner_w, inner_h = max(box - 2 * pad, 8), max(box_h - 2 * pad, 8)
-    w, h = image.size
-    ratio = min(inner_w / w, inner_h / h)
-    image = image.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), _Image.LANCZOS)
-    framed = _Image.new("RGBA", (box, box_h), tuple(card_bg) + (255,))
-    framed.paste(image, ((box - image.width) // 2, (box_h - image.height) // 2), image)
-
-    radius = int(box * radius_ratio)
-    m = _Image.new("L", (box, box_h), 0)
-    _ImageDraw.Draw(m).rounded_rectangle([0, 0, box - 1, box_h - 1], radius=radius, fill=255)
-    card = _Image.new("RGBA", (box, box_h), (0, 0, 0, 0))
-    card.paste(framed, (0, 0), m)
-    _ImageDraw.Draw(card).rounded_rectangle([0, 0, box - 1, box_h - 1], radius=radius,
-                                           outline=(96, 116, 200, 235), width=2)
-    return card
-
-
-def whale_frames(size: int = 96):
-    """
-    生成界面用的鲸鱼娘动画帧（透明底）。
-    返回 [(PIL.Image, 停留毫秒), ...]，包含轻微上下浮动与一次眨眼。
-    """
-    frames = []
-    bob = (0, -2, -3, -2, 0, 2, 3, 2)
-    for index, offset in enumerate(bob):
-        # 第 4、5 帧眨眼
-        image = draw_whale(size, blink=(index in (3, 4)), background=None)
-        if offset:
-            from PIL import Image as _Image
-            shifted = _Image.new("RGBA", image.size, (0, 0, 0, 0))
-            shifted.paste(image, (0, offset), image)
-            image = shifted
-        frames.append((image, 220))
-    return frames
-
-
-def load_custom_whale_images():
-    """
-    读取用户自定义的鲸鱼娘图片：
-    把 png / gif 放进 exe 同目录的 whale 文件夹即可（gif 会自动分帧）。
-    找不到就返回空列表，界面会退回内置的绘制形象。
-    """
-    result = []
-    try:
-        from PIL import Image as _Image
-        # 搜索顺序：exe 内置资源 -> 用户放的 whale/mascot/形象 目录
-        # 内置优先级更高，保证不管从哪里运行都一定显示立绘
-        search_dirs = [BUNDLED_ASSET_DIR] + list(WHALE_CUSTOM_DIRS)
-        for folder in search_dirs:
-            if not folder or not os.path.isdir(folder):
-                continue
-            names = sorted(n for n in os.listdir(folder)
-                           if n.lower().endswith((".png", ".gif", ".jpg", ".jpeg", ".webp")))
-            for name in names:
-                if len(result) >= 12:
-                    break                     # 上限 12 帧，避免长图集把界面拖慢
-                path = os.path.join(folder, name)
-                try:
-                    with _Image.open(path) as im:
-                        is_animated = getattr(im, "n_frames", 1) > 1
-                        frames = []
-                        try:
-                            while True:
-                                # 多张静态图时每张停留久一点（轮播展示）；
-                                # 单个动图则尊重它自己的帧间隔
-                                frames.append((im.convert("RGBA").copy(),
-                                               (im.info.get("duration", 300) or 300)
-                                               if is_animated else 3000))
-                                im.seek(im.tell() + 1)
-                        except EOFError:
-                            pass
-                        for pil_image, duration in frames:
-                            tiled = mascot_tile(pil_image, box=WHALE_BOX, box_h=WHALE_BOX_H)
-                            result.append((tiled if tiled is not None else pil_image,
-                                           max(120, int(duration))))
-                except Exception as exc:
-                    _console_debug("读取自定义形象失败 %s：%r" % (name, exc))
-            if result:
-                break
-        if result:
-            where = "程序内置" if folder == BUNDLED_ASSET_DIR else os.path.basename(folder)
-            log("已加载形象：{} 帧（来自{}）".format(len(result), where))
-    except Exception:
-        pass
-    return result
 
 
 # =====================================================================
@@ -2257,6 +2014,107 @@ def check_tesseract_langs(tesseract_path: str):
     return False, "语言包：缺少 chi_sim，请在 Tesseract 安装目录执行 tessdata 中文包补齐（现有：{}）".format(
         ", ".join(langs) if langs else "无"
     )
+
+
+def audit_runtime_environment(tesseract_path: str = "") -> bool:
+    """
+    启动时的完整环境自检（图形界面用）：发现的问题逐条用红色打出来。
+
+    与 detect_environment 的区别：这里还检查“Python 运行时依赖”和“后端输入接口”
+    （SendInput / 剪贴板）。这两类问题以前要等用户点“开始自动填写”才暴露，
+    而那时他已经以为程序是可用的了。
+
+    返回 True 表示没有阻塞性问题。
+    """
+    problems = []
+    log_step("[环境] 启动自检")
+
+    # 1) Python 运行时依赖
+    deps = [
+        ("pyautogui", "pyautogui"),
+        ("pytesseract", "pytesseract"),
+        ("cv2", "opencv-python"),
+        ("numpy", "numpy"),
+        ("pyperclip", "pyperclip"),
+        ("pygetwindow", "pygetwindow"),
+        ("PIL", "Pillow"),
+    ]
+    missing = []
+    for module, package in deps:
+        try:
+            __import__(module)
+        except Exception:                      # noqa: BLE001 - 依赖缺失时只要名字
+            missing.append(package)
+    if missing:
+        desc = "缺少 Python 依赖：{}".format("、".join(missing))
+        log_err("  [异常] {}".format(desc))
+        problems.append(desc)
+    else:
+        log("  [通过] Python 依赖齐全：pyautogui / pytesseract / cv2 / numpy / "
+            "pyperclip / pygetwindow / Pillow")
+
+    # 2) Tesseract OCR 与中文语言包
+    path = tesseract_path or read_tesseract_memo() or auto_find_tesseract()
+    if not path or not os.path.isfile(path):
+        desc = "未找到 Tesseract OCR（tesseract.exe）"
+        log_err("  [异常] {}：请安装 Tesseract 并勾选 chi_sim 中文语言包".format(desc))
+        problems.append(desc)
+    else:
+        log("  [通过] Tesseract OCR：{}".format(path))
+        lang_ok, lang_desc = check_tesseract_langs(path)
+        if lang_ok:
+            log("  [通过] 中文语言包：{}".format(lang_desc))
+        else:
+            log_err("  [异常] {}".format(lang_desc))
+            problems.append(lang_desc)
+
+    # 3) 后端输入接口（SendInput 逐字键入 / 剪贴板备用）
+    if _IS_WINDOWS:
+        api = _send_input_api()
+        if api is None:
+            desc = "后端输入接口（SendInput）不可用，中文无法直接键入"
+            log_err("  [异常] {}：只能退回剪贴板粘贴".format(desc))
+            problems.append(desc)
+        else:
+            log("  [通过] 后端输入接口：SendInput（逐字键入，不占用剪贴板）")
+    else:
+        log_warn("  [警告] 非 Windows 系统，后端输入接口不可用")
+
+    clipboard_ok = True
+    try:
+        import pyperclip as _pc
+        _pc.copy(_pc.paste())
+    except Exception as exc:                   # noqa: BLE001
+        clipboard_ok = False
+        log_warn("  [警告] 剪贴板通道不可用：{}（勾选“后端直接键入”可绕过）".format(exc))
+    if clipboard_ok:
+        log("  [通过] 剪贴板通道（备用）：可用")
+
+    # 4) 权限与屏幕缩放（不影响大部分场景，用黄色提示，不阻塞）
+    ok, desc = check_admin()
+    if ok:
+        log("  [通过] {}".format(desc))
+    else:
+        log_warn("  [警告] {}".format(desc))
+    percent, desc = get_screen_scale_percent()
+    if percent is None:
+        log_warn("  [警告] {}".format(desc))
+    elif percent == 100:
+        log("  [通过] {}".format(desc))
+    else:
+        log_warn("  [警告] {}（程序按实际 DPI 换算坐标，一般不影响使用）".format(desc))
+
+    # 5) 结构化定位后端（有没有都能跑，属于信息项）
+    if cdp_available_port():
+        log("  [通过] DevTools 调试端口已开放，将优先用直写方式定位")
+    else:
+        log("  [信息] 未检测到浏览器调试端口（9222/9223/9333），按控件与 OCR 方式定位")
+
+    if problems:
+        log_err("[环境] 发现 {} 项问题，请按上面红字处理后再开始填写。".format(len(problems)))
+        return False
+    log_ok("[环境] 运行环境正常。")
+    return True
 
 
 def detect_environment(tesseract_path: str) -> bool:
@@ -5620,6 +5478,7 @@ def verify_value_landed(box: tuple, value: str, allow_select: bool = True):
         1) 剪贴板精确回读（约 0.1 秒，中文也不会认错）—— 主力；
         2) 剪贴板不可用时退回快速 OCR 回读（约 0.75 秒）；
         3) 还判不了再用保底版 OCR 重读一次。
+    开了「后端直接键入」时整条链路都不碰剪贴板，直接从第 2 步开始。
     返回 True / False / None（None = 无法判断）
     """
     wanted = cached_norm(value)
@@ -5636,7 +5495,12 @@ def verify_value_landed(box: tuple, value: str, allow_select: bool = True):
             _LAST_READBACK[0] = uia_text
             return True
 
-    clip_text = read_back_value_clipboard(box, allow_select)
+    # 勾了“后端直接键入”就必须真的不碰剪贴板：回读也走 OCR，
+    # 否则 Ctrl+A / Ctrl+C 照样会把用户的剪贴板冲掉（v1.1.9 实际踩到过）。
+    if DIRECT_INPUT_ONLY:
+        clip_text = None
+    else:
+        clip_text = read_back_value_clipboard(box, allow_select)
     if clip_text is not None:
         _LAST_READBACK[0] = clip_text
         # 只在"确实读到了内容"时短路返回；
@@ -6979,7 +6843,7 @@ def main() -> int:
         _setup_console()
         return gui_mode()
 
-    log_title("腾讯文档收集表自动填写工具  auto_fill.py")
+    log_title("收集表自动填写工具  auto_fill.py")
     show_legal_notice()
 
     # 全流程包裹：标准输入被关闭时给出友好提示，而不是抛出英文堆栈

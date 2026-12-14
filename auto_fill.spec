@@ -14,7 +14,7 @@
 #
 # 想改成单文件：把下方 EXE 段落里的 a.binaries / a.datas 从 EXE 挪回，
 # 或者直接用命令行：
-#   pyinstaller auto_fill.py --onefile --windowed --icon auto_fill.ico --add-data "assets;assets"
+#   pyinstaller auto_fill.py --onefile --windowed --icon auto_fill.ico
 from PyInstaller.utils.hooks import collect_submodules
 
 # 核心依赖必须显式声明。
@@ -34,13 +34,13 @@ hiddenimports += collect_submodules('comtypes')
 # 这些库程序完全用不到，排除掉能显著瘦身（pandas/matplotlib 是被间接依赖拉进来的）
 excludes = ['pandas', 'matplotlib', 'IPython', 'lxml', 'jinja2', 'pytest', 'setuptools', 'pip']
 
-APP_NAME = '腾讯文档收集表自动填写工具'
+APP_NAME = '收集表自动填写工具'
 
 a = Analysis(
     ['auto_fill.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets', 'assets')],
+    datas=[],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
