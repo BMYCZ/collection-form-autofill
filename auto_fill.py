@@ -1074,7 +1074,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "收集表自动填写工具"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 UI_SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")           # 界面选项记忆（勾选框）
