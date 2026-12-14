@@ -146,15 +146,17 @@
 
 | 方式 | 怎么写入 | 什么时候用 |
 |---|---|---|
-| 鼠标 + 剪贴板（默认） | 点击聚焦 → `Ctrl+A` 全选 → 剪贴板粘贴 | 通用，一次完成，长文本也快 |
-| 逐字键入（`--no-clipboard`） | `SendInput` 以 `KEYEVENTF_UNICODE` 逐字符注入 | 剪贴板被别的程序占用、或不想覆盖用户剪贴板时 |
-| DevTools 直写（自动） | 在页面内部聚焦元素后 `Input.insertText` | 浏览器开了调试端口时自动优先使用，不点鼠标、不碰剪贴板、不要求窗口在前台 |
+| 后端直接键入（默认，v1.1.8） | `SendInput` 以 `KEYEVENTF_UNICODE` 把整串字符一次投递 | 不写剪贴板，中文、数字、符号都能进；一个字段约 0.01 秒 |
+| 剪贴板粘贴（`--clipboard`） | 点击聚焦 → `Ctrl+A` 全选 → 剪贴板粘贴 | 逐字键入被输入法/安全软件拦截时的退路，长文本更快 |
+| DevTools 直写（自动） | 在页面内部聚焦元素后 `Input.insertText` | 浏览器开了调试端口时自动最优先，不点鼠标、不碰剪贴板、不要求窗口在前台 |
 
 两条不用剪贴板的路各自解决一个老问题：
 
-- **逐字键入**：`pyautogui.typewrite` 只认 ASCII 键表，中文会被静默丢弃（不报错、也不输入），
+- **直接键入**：`pyautogui.typewrite` 只认 ASCII 键表，中文会被静默丢弃（不报错、也不输入），
   所以旧版拿它给中文姓名兜底等于空转。`SendInput` 是系统级的“输入这个 Unicode 字符”，
   中文、符号都能进；emoji 这类增补字符会拆成高低两个码元依次发送。
+  v1.1.8 起改成**整串事件一次投递**（`cInputs=N`、`cbSize=sizeof(INPUT)`），
+  14 个字符实测 0.007 秒；旧的逐字符加 `sleep` 写法要 0.16 秒以上。
 - **DevTools 直写**：`label`/`placeholder`/元素矩形都由页面自己给出，坐标与缩放无关；
   写入走浏览器真正的文本通道（会派发 `beforeinput`/`input` 事件），React 受控组件也能收到变化。
   直接改 `el.value` 是行不通的——框架下一次重渲染就会把值冲掉。
@@ -166,10 +168,11 @@
 ```
 
 不加这两个参数也能正常用，程序会自动落到前两条。
+第三条是**定位 + 写入**一起加速：读 DOM 拿字段名，再用浏览器自己的文本通道写值。
 
 **端口开着时它优先于 UIA。**（v1.1.5 起）只要探测到 9222/9223/9333 有人监听，定位就直接走
 DevTools 读 DOM，不再先问 UIA——UIA 拿到的名称往往是整行“\*灯架证申请人CN”，还要再猜一次
-字段名；DOM 的标签和占位符是页面自己给的，更准。例外：`--no-clipboard`/勾选框只影响写入通道，
+字段名；DOM 的标签和占位符是页面自己给的，更准。例外：`--clipboard`/勾选框只影响写入通道，
 不影响定位优先级。
 
 ### 怎么确认调试端口真的生效了
@@ -193,9 +196,9 @@ auto_fill.exe --check-cdp
    `"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\autofill-profile"`。
    写到「起始位置」里、或塞进引号里面都是无效的。
 
-图形界面里也留了一个对应的勾选框：**“全程不碰剪贴板（逐字键入，中文可正常输入，稍慢）”**，
-勾上等同于命令行加 `--no-clipboard`；选择会记在 `settings.json` 里，下次打开界面保持不变。
-不勾就是默认的剪贴板粘贴。
+图形界面里也留了一个对应的勾选框：**“后端直接键入（不碰剪贴板，推荐；取消则退回剪贴板粘贴）”**，
+**默认就是勾上的**（v1.1.8 起）；取消勾选等同于命令行加 `--clipboard`。
+选择会记在 `settings.json` 的 `direct_input` 里，下次打开界面保持不变。
 
 界面上还有第二个勾选框：**“即将填写的表单是小程序形式（选错会导致填写失败）”**，
 勾上等同于 `--miniprogram`，作用是跳过 UIA 与 DevTools、直接 OCR。这个选择同样记在
@@ -314,20 +317,20 @@ python auto_fill.py
 | `learned_labels.txt` | 学习到的标签词 |
 | `page_profile.json` | 页面配置：字段别名（`fields.<字段>.aliases`）、共享前缀（`shared_prefixes`）；不填则用内置默认 |
 | `field_memory.json` | 小程序/客户端窗口的输入框位置记忆（按进程 + 窗口尺寸），失效会自动作废 |
-| `settings.json` | 界面选项记忆（是否勾选“全程不碰剪贴板”） |
+| `settings.json` | 界面选项记忆（是否勾选“后端直接键入”） |
 | `运行日志.txt` | 运行日志（出问题时看这个） |
 
 ## 命令行参数
 
 ```
-auto_fill.exe [--gui | --cli] [--no-clipboard] [--miniprogram] [--check-cdp]
+auto_fill.exe [--gui | --cli] [--clipboard] [--miniprogram] [--check-cdp]
 ```
 
 | 参数 | 说明 |
 |---|---|
 | 无 / `--gui` | 图形界面（默认） |
 | `--cli` | 命令行模式，需要可用的控制台窗口；拿不到控制台会自动退回图形界面 |
-| `--no-clipboard` | 不用剪贴板，改为 `SendInput` 逐字键入（也可用环境变量 `AUTOFILL_NO_CLIPBOARD=1`） |
+| `--clipboard` | 改用剪贴板粘贴（默认是后端直接键入，不碰剪贴板；也可用 `AUTOFILL_USE_CLIPBOARD=1`） |
 | `--miniprogram` | 表单是小程序形式：跳过 UIA/DevTools，直接 OCR（选错会填失败） |
 | `--check-cdp` | 只检查浏览器调试端口是否开着（DevTools 直写的前提），不截图、不填表 |
 | `--help` | 打印用法 |

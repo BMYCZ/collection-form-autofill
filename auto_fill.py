@@ -692,17 +692,17 @@ def gui_mode() -> int:
     ttk.Checkbutton(left, text="填完后自动点击“提交”", variable=auto_submit).grid(
         row=len(inputs) + 2, column=0, columnspan=3, sticky="w", pady=(px(10), 0))
 
-    # 写入方式：默认走剪贴板粘贴（最快）；勾选后全程不碰剪贴板，改用 SendInput 逐字键入。
-    # 选项记在 settings.json 里，下次打开界面保持上次的选择。
+    # 写入方式：v1.1.8 起默认「后端直接键入」（SendInput，不碰剪贴板），
+    # 只有用户主动取消勾选才退回剪贴板粘贴。选项记在 settings.json（键名 direct_input）。
     ui_settings = _load_ui_settings()
     mini_program = tk.BooleanVar(value=bool(ui_settings.get("miniprogram", False)))
     ttk.Checkbutton(left, text="即将填写的表单是小程序形式（选错会导致填写失败）",
                     variable=mini_program).grid(
         row=len(inputs) + 3, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
 
-    no_clipboard = tk.BooleanVar(value=bool(ui_settings.get("no_clipboard", DIRECT_INPUT_ONLY)))
-    ttk.Checkbutton(left, text="全程不碰剪贴板（逐字键入，中文可正常输入，稍慢）",
-                    variable=no_clipboard).grid(
+    direct_input = tk.BooleanVar(value=bool(ui_settings.get("direct_input", True)))
+    ttk.Checkbutton(left, text="后端直接键入（不碰剪贴板，推荐；取消则退回剪贴板粘贴）",
+                    variable=direct_input).grid(
         row=len(inputs) + 4, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
 
     # ---------------------------------------------------------------- 状态行
@@ -834,9 +834,9 @@ def gui_mode() -> int:
             return
         # 勾选框决定写入通道：勾上就完全不碰剪贴板（SendInput 逐字键入）
         global DIRECT_INPUT_ONLY, FORCE_OCR_MODE
-        DIRECT_INPUT_ONLY = bool(no_clipboard.get())
-        if ui_settings.get("no_clipboard") != DIRECT_INPUT_ONLY:
-            ui_settings["no_clipboard"] = DIRECT_INPUT_ONLY
+        DIRECT_INPUT_ONLY = bool(direct_input.get())
+        if ui_settings.get("direct_input") != DIRECT_INPUT_ONLY:
+            ui_settings["direct_input"] = DIRECT_INPUT_ONLY
             _save_ui_settings(ui_settings)
         # 勾选框决定定位策略：勾上就当作小程序页面，跳过 UIA/CDP，直接 OCR
         FORCE_OCR_MODE = bool(mini_program.get())
@@ -1013,7 +1013,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.7"
+APP_VERSION = "1.1.8"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 UI_SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")           # 界面选项记忆（勾选框）
@@ -1034,13 +1034,13 @@ MAX_LABEL_CHARS = 24              # 标签文本长度上限，超过则视为�
 RETRY_LIMIT = 100                 # 主定位循环最大重试次数
 RETRY_SLEEP = 0.1                 # 每次重试间隔（秒）
 PATCH_SCAN_LIMIT = 3              # 补漏扫描最大轮数（每轮一次完整 OCR，不宜过多）
-CLICK_SETTLE = 0.18               # 点击后等待输入框聚焦的时间
-PASTE_SETTLE = 0.12               # 粘贴后等待页面把内容画出来的时间（回读读的是渲染结果）
-TYPE_INTERVAL = 0.004             # 逐字键入时每个字符之间的间隔（秒）
+CLICK_SETTLE = 0.10               # 点击后等待输入框聚焦的时间（v1.1.8：0.18 -> 0.10）
+PASTE_SETTLE = 0.08               # 写入后等待页面把内容画出来的时间（v1.1.8：0.12 -> 0.08）
+TYPE_INTERVAL = 0.0               # 键入字符间隔；0 = 整串一次投递（v1.1.8 默认，最快）
 # 写入方式：默认用剪贴板粘贴（一次完成，最稳也最快）。
 # 置 True 后完全不用剪贴板，改用 SendInput 逐字键入：
-# 由命令行 --no-clipboard 或环境变量 AUTOFILL_NO_CLIPBOARD=1 打开。
-DIRECT_INPUT_ONLY = False
+# v1.1.8 起默认就是 True（后端直接键入）；命令行 --clipboard 可退回剪贴板粘贴。
+DIRECT_INPUT_ONLY = True    # v1.1.8：默认直接键入（后端输入，不碰剪贴板）
 
 # 定位方式：用户明确勾了“表单是小程序形式”（或命令行 --miniprogram）时置 True。
 # 置 True 后 current_environment() 一律当成小程序处理：跳过 UIA/DevTools，
@@ -5478,7 +5478,7 @@ def box_looks_focused(box: tuple, baseline) -> bool:
     return False
 
 
-def read_back_value_clipboard(box: tuple, allow_select: bool = True):
+def _read_back_clipboard_raw(box: tuple, allow_select: bool = True):
     """
     用剪贴板精确回读输入框里的内容（比 OCR 又快又准，中文也不会认错字）。
 
@@ -5514,6 +5514,30 @@ def read_back_value_clipboard(box: tuple, allow_select: bool = True):
         # 统一返回 None（读不到），由 OCR 回读给出结论。
         return None
     return cached_norm(text)
+
+
+def read_back_value_clipboard(box: tuple, allow_select: bool = True):
+    """
+    剪贴板回读的包装层：读完把用户原来的剪贴板内容放回去。
+
+    为什么要包一层：回读必须先把剪贴板写成哨兵值，再 Ctrl+C 抓内容，
+    这一步会顺手把用户正在复制的东西冲掉。用户往往刚复制了 QQ 号/手机号来粘贴，
+    被程序覆盖体验很差，所以这里先存一份再还原（只处理文本，图片/文件类还原不了，
+    那种情况只能覆盖，这也是默认不使用剪贴板的另一个理由）。
+    """
+    previous = ""
+    try:
+        previous = pyperclip.paste() or ""
+    except Exception:                           # noqa: BLE001
+        previous = ""
+    try:
+        return _read_back_clipboard_raw(box, allow_select)
+    finally:
+        if previous and previous != CLIP_SENTINEL:
+            try:
+                pyperclip.copy(previous)
+            except Exception:                   # noqa: BLE001
+                pass
 
 
 def _value_matches(read_back, wanted: str):
@@ -5685,7 +5709,24 @@ def type_text_unicode(value: str, delay: float = TYPE_INTERVAL) -> bool:
         return False
     INPUT, KEYBDINPUT, send = api
     try:
-        for flags, code in _unicode_input_events(value):
+        events = _unicode_input_events(value)
+        if not events:
+            return False
+        if not delay:
+            # 整串事件一次提交：SendInput 的队列有序，浏览器按顺序消费，不必逐字符 sleep。
+            # 11 位手机号从“约 0.05 秒 + 每字符一次系统调用”降到一次系统调用。
+            buffer = (INPUT * len(events))()
+            for index, (flags, code) in enumerate(events):
+                buffer[index].type = INPUT_KEYBOARD
+                buffer[index].ki = KEYBDINPUT(0, code, flags, 0, 0)
+            # send.argtypes 声明的是 POINTER(INPUT)，数组指针要先 cast，
+            # 否则 ctypes 直接抛 ArgumentError（v1.1.8 首版就踩了这个坑，被实测抓出来）。
+            pointer = ctypes.cast(buffer, ctypes.POINTER(INPUT))
+            # 注意：SendInput 第三个参数是「单个 INPUT 的大小」，不是总字节数。
+            # 传总字节数会直接返回 0 + ERROR_INVALID_PARAMETER(87)（实测踩过）。
+            sent = send(len(events), pointer, ctypes.sizeof(INPUT))
+            return sent == len(events)
+        for flags, code in events:
             event = INPUT(type=INPUT_KEYBOARD)
             event.ki = KEYBDINPUT(0, code, flags, 0, 0)
             if send(1, ctypes.byref(event), ctypes.sizeof(INPUT)) != 1:
@@ -5703,11 +5744,11 @@ def paste_value(value: str) -> None:
     把值写进当前焦点框。
 
     默认走剪贴板粘贴：一次完成，长文本也快。
-    打开 DIRECT_INPUT_ONLY（--no-clipboard）后改为 SendInput 逐字键入，
+    打开 DIRECT_INPUT_ONLY（v1.1.8 起默认）后改为 SendInput 整串键入，
     完全绕开剪贴板——适合剪贴板被别的程序占用、或不想污染用户剪贴板的场景。
     """
     if DIRECT_INPUT_ONLY:
-        if type_text_unicode(value):
+        if type_text_unicode(value, delay=0.0):
             return
         log_warn("逐字键入不可用，退回剪贴板粘贴。")
     try:
@@ -5816,7 +5857,7 @@ def fill_one_field(box: tuple, value: str, label_text: str = "", prepared: bool 
         pyautogui.moveTo(box[0], box[1])
     except Exception:
         pass
-    time.sleep(0.05)
+    time.sleep(0.02)
     baseline = sample_box_border(box)
     pyautogui.click(box[0], box[1])
     time.sleep(CLICK_SETTLE)
@@ -6860,16 +6901,16 @@ def main() -> int:
     force_gui = any(a in ("--gui", "/gui", "-g") for a in argv)
     force_cli = any(a in ("--cli", "/cli") for a in argv)
     # 完全不用剪贴板的写入模式：适合剪贴板被占用、或不想覆盖用户剪贴板内容的场景
-    if "--no-clipboard" in argv or os.environ.get("AUTOFILL_NO_CLIPBOARD") == "1":
-        DIRECT_INPUT_ONLY = True
+    if "--clipboard" in argv or os.environ.get("AUTOFILL_USE_CLIPBOARD") == "1":
+        DIRECT_INPUT_ONLY = False
     # 手动指定“小程序形式”：跳过 UIA/DevTools，直接 OCR
     if "--miniprogram" in argv or "--mini" in argv:
         FORCE_OCR_MODE = True
     if "--help" in argv or "-h" in argv or "/?" in argv:
-        print("用法：auto_fill.exe [--gui | --cli] [--no-clipboard] [--miniprogram] [--check-cdp]")
+        print("用法：auto_fill.exe [--gui | --cli] [--clipboard] [--miniprogram] [--check-cdp]")
         print("  --gui           图形界面（默认）")
         print("  --cli           命令行模式，需要可用的控制台窗口")
-        print("  --no-clipboard  不用剪贴板，改为逐字键入（默认粘贴，更快）")
+        print("  --clipboard     改用剪贴板粘贴（默认是后端直接键入，不碰剪贴板）")
         print("  --miniprogram   表单是小程序形式：跳过 UIA/DevTools，直接 OCR（选错会填失败）")
         print("  --check-cdp     只检查浏览器调试端口是否开着（高精度直写模式的前提）")
         return 0

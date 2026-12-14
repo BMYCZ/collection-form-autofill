@@ -15,6 +15,7 @@
 或者：
     pytest tests/test_core.py
 """
+import ctypes
 import os
 import sys
 
@@ -529,6 +530,45 @@ def test_force_ocr_mode():
         af._ENV_CACHE.update(saved["env_cache"])
 
 
+def test_batch_typing_default():
+    """
+    v1.1.8：默认就是后端直接键入，而且整串一次 SendInput 提交（不再逐字符 sleep）。
+
+    这里只替换真正调用 SendInput 的那个函数，结构体仍用程序自己构建的，
+    这样“一次调用投递 N 个事件”是真的被验证到，而不是靠 mock 假装。
+    """
+    check("默认直接键入（不碰剪贴板）", af.DIRECT_INPUT_ONLY is True, af.DIRECT_INPUT_ONLY)
+    check("字符间隔默认 0", af.TYPE_INTERVAL == 0.0, af.TYPE_INTERVAL)
+
+    api = af._send_input_api()
+    if api is None:                       # 非 Windows 或 SendInput 不可用时跳过
+        print("   （SendInput 不可用，跳过批量投递验证）")
+        return
+    INPUT, KB, _real = api
+    calls = []
+
+    def fake_send(count, pointer, size):
+        calls.append((count, size))
+        return count
+
+    af._SEND_INPUT_CACHE["api"] = (INPUT, KB, fake_send)
+    try:
+        ok = af.type_text_unicode("13800001111", delay=0.0)
+        check("整串键入返回成功", ok is True)
+        check("只调用一次 SendInput", len(calls) == 1, calls)
+        check("一次投递 22 个事件（11 字符 × 按下+抬起）",
+              calls and calls[0][0] == 22, calls)
+        # SendInput 的 cbSize 必须是「单个 INPUT 的大小」：传总字节数会被判 ERROR_INVALID_PARAMETER
+        check("cbSize 传单个 INPUT 的大小",
+              calls and calls[0][1] == ctypes.sizeof(INPUT), (calls, ctypes.sizeof(INPUT)))
+
+        calls.clear()
+        af.type_text_unicode("张三", delay=0.5)
+        check("指定延时时退回逐字符投递", len(calls) == 4, calls)
+    finally:
+        af._SEND_INPUT_CACHE["api"] = api
+
+
 def main():
     print("=" * 60)
     print("auto_fill 纯逻辑单元测试")
@@ -538,7 +578,8 @@ def main():
                  test_duplicate_box_rejected, test_helpers, test_direct_input,
                  test_qq_long_label_with_hint, test_structured_locator,
                  test_process_once_fallback_merge, test_environment_detection,
-                 test_memory_hot_path, test_locator_prefers_cdp_port, test_force_ocr_mode):
+                 test_memory_hot_path, test_locator_prefers_cdp_port, test_force_ocr_mode,
+                 test_batch_typing_default):
         print("\n-- %s" % func.__name__)
         func()
     print("\n" + "=" * 60)
