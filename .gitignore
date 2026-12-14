@@ -6,7 +6,6 @@ __pycache__/
 .venv/
 venv/
 env/
-
 # ---- 打包产物 ----
 build/
 dist/
@@ -18,7 +17,6 @@ release/
 # auto_fill.spec 是本项目维护的打包配置，需要提交；
 # 只忽略 PyInstaller 自动生成的其他 spec
 # *.spec
-
 # ---- 运行时生成的文件（含个人信息，别提交）----
 tesseract_path.txt
 learned_labels.txt
@@ -29,7 +27,6 @@ err_gui.txt
 out_gui.txt
 识别截图.png
 autofill_console.log
-
 # ---- 编辑器 / 系统 ----
 .vscode/
 .idea/
@@ -37,6 +34,11 @@ autofill_console.log
 Thumbs.db
 desktop.ini
 .DS_Store
-
-# �û���ѹ�����ĳ�ƷĿ¼�������
-��Ѷ�ĵ��ռ����Զ���д����-v*-win64/
+# �û���ѹ�����ĳ�ƷĿ¼�������
+��Ѷ�ĵ��ռ����Զ���д����-v*-win64/
+# 用户解压出来的成品目录，不入库
+腾讯文档收集表自动填写工具-v*-win64/
+settings.json
+field_memory.json
+tess_*
+*.tsv

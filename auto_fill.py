@@ -328,6 +328,27 @@ def _relaunch_with_console() -> bool:
         return False
 
 
+def _load_ui_settings() -> dict:
+    """读取界面选项记忆；文件不存在或损坏时返回空字典，界面仍用默认值。"""
+    try:
+        if os.path.exists(UI_SETTINGS_FILE):
+            with open(UI_SETTINGS_FILE, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                return data
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("读取界面选项记忆失败：%r" % (exc,))
+    return {}
+
+
+def _save_ui_settings(data: dict) -> None:
+    try:
+        with open(UI_SETTINGS_FILE, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("写入界面选项记忆失败：%r" % (exc,))
+
+
 def gui_mode() -> int:
     """
     图形界面模式（默认模式）。
@@ -630,6 +651,14 @@ def gui_mode() -> int:
     ttk.Checkbutton(left, text="填完后自动点击“提交”", variable=auto_submit).grid(
         row=len(inputs) + 2, column=0, columnspan=3, sticky="w", pady=(px(10), 0))
 
+    # 写入方式：默认走剪贴板粘贴（最快）；勾选后全程不碰剪贴板，改用 SendInput 逐字键入。
+    # 选项记在 settings.json 里，下次打开界面保持上次的选择。
+    ui_settings = _load_ui_settings()
+    no_clipboard = tk.BooleanVar(value=bool(ui_settings.get("no_clipboard", DIRECT_INPUT_ONLY)))
+    ttk.Checkbutton(left, text="全程不碰剪贴板（逐字键入，中文可正常输入，稍慢）",
+                    variable=no_clipboard).grid(
+        row=len(inputs) + 3, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
+
     # ---------------------------------------------------------------- 状态行
     status = tk.Label(root, text="", bg=BG, fg=ERR_COLOR, font=font_body,
                       anchor="w", justify="left", wraplength=px(820))
@@ -757,6 +786,12 @@ def gui_mode() -> int:
         values = validate_and_collect()
         if not values:
             return
+        # 勾选框决定写入通道：勾上就完全不碰剪贴板（SendInput 逐字键入）
+        global DIRECT_INPUT_ONLY
+        DIRECT_INPUT_ONLY = bool(no_clipboard.get())
+        if ui_settings.get("no_clipboard") != DIRECT_INPUT_ONLY:
+            ui_settings["no_clipboard"] = DIRECT_INPUT_ONLY
+            _save_ui_settings(ui_settings)
         state["values"] = values
         state["running"] = True
         start_button.configure(state="disabled", text="正在执行...")
@@ -926,9 +961,10 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
+UI_SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")           # 界面选项记忆（勾选框）
 LEARNED_LABELS_FILE = os.path.join(APP_DIR, "learned_labels.txt")   # 学习到的标签记忆
 DEFAULT_TESSERACT_PATH = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 DEFAULT_TESSERACT_PATH_X86 = r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"
