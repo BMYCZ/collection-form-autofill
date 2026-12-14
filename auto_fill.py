@@ -350,6 +350,42 @@ def _save_ui_settings(data: dict) -> None:
         _console_debug("写入界面选项记忆失败：%r" % (exc,))
 
 
+def fit_window_to_content(root, base_w, base_h, screen_w, screen_h, reserved=110):
+    """
+    按“控件实际需要的高度”放大窗口，保证底部“开始填写”按钮一定落在可视区内。
+
+    旧实现只按屏幕高度的固定比例给初始尺寸（再夹到 820px），1080p + 150% 缩放下
+    内容比窗口高，底部按钮被挤出屏幕，新用户看不到入口，只能拖窗口或猜。
+    这里在控件全部 pack 完、mainloop 之前量一次 reqwidth/reqheight，
+    取「内容需求」与「基准尺寸」的较大者，再受屏幕尺寸约束，最后居中摆放。
+    """
+    try:
+        root.update_idletasks()
+        need_w = int(root.winfo_reqwidth())
+        need_h = int(root.winfo_reqheight())
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("测量窗口内容尺寸失败：%r" % (exc,))
+        return (int(base_w), int(base_h))
+
+    avail_w = max(560, int(screen_w) - 40)
+    avail_h = max(460, int(screen_h) - int(reserved))
+    fit_w = int(min(max(need_w, int(base_w)), avail_w))
+    fit_h = int(min(max(need_h, int(base_h)), avail_h))
+    x = max(0, (int(screen_w) - fit_w) // 2)
+    # 垂直方向留点余量再按比例摆，但不能让窗口底边跑到屏幕外面去
+    y = max(0, (int(screen_h) - fit_h) // 3)
+    y = min(y, max(0, int(screen_h) - fit_h - 8))
+    try:
+        root.geometry("{}x{}+{}+{}".format(fit_w, fit_h, x, y))
+        # 允许缩小，但不要把底部按钮区压到看不见
+        root.minsize(min(520, fit_w), min(640, fit_h))
+    except Exception as exc:                    # noqa: BLE001
+        _console_debug("设置窗口尺寸失败：%r" % (exc,))
+    _console_debug("窗口按内容调整：%dx%d（内容需求 %dx%d，屏幕 %dx%d）"
+                   % (fit_w, fit_h, need_w, need_h, screen_w, screen_h))
+    return (fit_w, fit_h)
+
+
 def gui_mode() -> int:
     """
     图形界面模式（默认模式）。
@@ -616,6 +652,10 @@ def gui_mode() -> int:
         _console_debug("setup_whale 失败：%r" % (exc,))
 
     body = ttk.Frame(root)
+    # 底部按钮条先 pack（side="bottom"）：pack 是「先到先得」，先占位的控件不会被
+    # 后面 expand 的区域挤掉。这样即使窗口被压到比内容矮，“开始填写”也始终在可视区。
+    bottom = ttk.Frame(root)
+    bottom.pack(side="bottom", fill="x", padx=px(14), pady=(px(8), px(12)))
     body.pack(fill="both", expand=True, padx=px(14), pady=(px(8), 0))
 
     # ---------------------------------------------------------------- 左：输入
@@ -675,9 +715,10 @@ def gui_mode() -> int:
     log_frame.pack(fill="both", expand=True, padx=px(14), pady=(px(4), 0))
     ttk.Label(log_frame, text="运行日志", font=font_bold).pack(anchor="w")
     # 日志区：height 只给 4 行作为「最小可见高度」，靠 expand 占满剩余空间。
-    # 之前写 height=14（14 行固定）在窗口变小时会把底部按钮顶出可视区（实测踩过坑）。
+    # 日志区给 7 行：窗口尺寸由 fit_window_to_content() 按内容自动放大，
+    # 不会再出现「固定高度把底部按钮顶出可视区」的老问题（height=14 那版踩过）。
     log_box = tk.Text(log_frame, wrap="word", font=font_mono, bg="#16171a", fg="#d2d2d2",
-                      insertbackground=FG, relief="flat", height=4)
+                      insertbackground=FG, relief="flat", height=7)
     log_box.pack(fill="both", expand=True, pady=(px(4), 0))
     for tag, color in (("ok", OK_COLOR), ("warn", WARN_COLOR), ("err", ERR_COLOR),
                        ("info", "#d2d2d2"), ("whale", ACCENT)):
@@ -717,8 +758,7 @@ def gui_mode() -> int:
             pass
 
     # ---------------------------------------------------------------- 底部按钮
-    bottom = ttk.Frame(root)
-    bottom.pack(fill="x", padx=px(14), pady=(px(8), px(12)))
+    # （bottom 框架在 body 之前已经创建并 pack，这里只往里面放按钮）
 
     def validate_and_collect():
         """
@@ -877,6 +917,7 @@ def gui_mode() -> int:
             WHALE_CUSTOM_DIRS[0]))
     if abs(scale - 1.0) > 0.01:
         append_log("检测到屏幕缩放 {:.0f}%，界面已按此比例放大。".format(scale * 100))
+    fit_window_to_content(root, win_w, win_h, screen_w, screen_h)
     animate_whale()
     _console_debug("界面构建完成，进入 mainloop")
     try:
@@ -972,7 +1013,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 UI_SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")           # 界面选项记忆（勾选框）
