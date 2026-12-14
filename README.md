@@ -419,7 +419,7 @@ pyinstaller --noconfirm --clean --onefile --windowed `
 
 - `--windowed` 隐藏控制台。**注意**：隐藏后 `--cli` 模式仍需要控制台，程序会自己 `AllocConsole`，
   拿不到就退回图形界面 —— 不会静默失败。
-- `--add-data "assets;assets"` 把鲸鱼立绘一起打进去，界面上才有形象。
+- `--add-data "assets;assets"` 把资源目录一起打进去。v1.1.9 起界面不再显示形象立绘，这里只剩程序图标等杂项资源；漏带不影响功能。
 - `--hidden-import "PIL._tkinter_finder"` 修 Pillow + tkinter 打包后 `PhotoImage` 报错。
 - **`--hidden-import pytesseract` 等依赖必须显式声明**：`pytesseract` / `pyperclip` /
   `pygetwindow` 都是纯 Python 包，程序里若用 `__import__()` 动态导入，

@@ -421,20 +421,22 @@ def gui_mode() -> int:
         "values": None,
     }
 
-    BG = "#1e1f22"
-    BG2 = "#26282c"
-    FG = "#e8e8e8"
-    SUB = "#9aa0a6"
-    ACCENT = "#4d6bfe"          # 鲸鱼蓝
-    CARD_BG = "#232741"         # 鲸鱼娘卡片底（深海蓝）
-    CARD_LINE = "#39406b"       # 卡片描边
-    BUBBLE_FG = "#c9d4ff"       # 气泡文字
-    OK_COLOR = "#5ddc7a"
-    WARN_COLOR = "#ffc44d"
-    ERR_COLOR = "#ff6b6b"
+    # 浅色主题（v1.1.9）：白底 + 浅灰分区，日志区也改成白底深字，
+    # 和腾讯文档的浅色页面放在一起不刺眼。
+    BG = "#f7f8fa"              # 窗口底色
+    BG2 = "#fbfcfe"             # 输入框 / 日志区底色（比纯白低一档，卡片里能分出层次）
+    FG = "#1f2329"              # 主文字
+    SUB = "#6b7280"             # 次要文字
+    ACCENT = "#2b6cf6"          # 主色（标题 / 主按钮）
+    LINE = "#dcdfe4"            # 描边 / 分隔线
+    LOG_BG = "#fbfcfe"
+    LOG_FG = "#374151"
+    OK_COLOR = "#12805c"
+    WARN_COLOR = "#b26a00"
+    ERR_COLOR = "#c02c38"
 
     root = tk.Tk()
-    root.title("%s v%s" % (APP_NAME, APP_VERSION))
+    root.title("收集表自动填写工具 v%s" % APP_VERSION)
 
     # 窗口尺寸取屏幕的 62% x 88%，并夹在合理区间内 —— 这样任何分辨率/缩放下
     # 底部按钮都在可视区内。用「点」为单位，交给 tk 的 scaling 换算（不要自己乘 scale）。
@@ -455,6 +457,154 @@ def gui_mode() -> int:
     except Exception:
         pass
 
+    WHITE = "#ffffff"
+
+    def round_rect(canvas, x1, y1, x2, y2, r, fill, outline=None):
+        """在 Canvas 上画一个圆角矩形（tk 没有原生圆角，用平滑多边形近似）。"""
+        r = max(1, min(r, int((x2 - x1) / 2), int((y2 - y1) / 2)))
+        points = [
+            x1 + r, y1, x2 - r, y1, x2 - r, y1,
+            x2, y1, x2, y1 + r, x2, y1 + r,
+            x2, y2 - r, x2, y2 - r, x2, y2,
+            x2 - r, y2, x2 - r, y2,
+            x1 + r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y2 - r,
+            x1, y1 + r, x1, y1 + r, x1, y1,
+            x1 + r, y1,
+        ]
+        return canvas.create_polygon(points, smooth=True, splinesteps=24,
+                                     fill=fill, outline=outline or fill, width=1)
+
+    class RoundedCheck(tk.Canvas):
+        """圆角勾选框：自绘方框 + 勾，比 ttk 原生选项框更贴合浅色卡片。"""
+
+        def __init__(self, parent, text, variable, font, parent_bg="#ffffff",
+                     accent="#2b6cf6", border="#c7ccd4", box=15, gap=8):
+            super().__init__(parent, bg=parent_bg, highlightthickness=0, bd=0,
+                             cursor="hand2")
+            self._var = variable
+            self._text = text
+            self._font = font
+            self._parent_bg = parent_bg
+            self._accent = accent
+            self._border = border
+            self._box = box
+            self._gap = gap
+            self.bind("<Button-1>", self._toggle)
+            var_name = variable
+            try:
+                var_name.trace_add("write", lambda *_: self._render())
+            except Exception:
+                pass
+            self._render()
+
+        def _render(self):
+            import tkinter.font as tkfont
+            f = tkfont.Font(font=self._font)
+            size = self._box
+            width = size + self._gap + f.measure(self._text) + 4
+            height = max(size, f.metrics("linespace")) + 6
+            super().configure(width=width, height=height)
+            self.delete("all")
+            y0 = (height - size) // 2
+            checked = bool(self._var.get())
+            fill = self._accent if checked else self._parent_bg
+            outline = self._accent if checked else self._border
+            round_rect(self, 1, y0, 1 + size, y0 + size, 4, fill, outline)
+            if checked:
+                self.create_line(1 + size * 0.26, y0 + size * 0.55,
+                                 1 + size * 0.45, y0 + size * 0.74,
+                                 1 + size * 0.78, y0 + size * 0.30,
+                                 fill="white", width=2, capstyle="round",
+                                 joinstyle="round")
+            self.create_text(size + self._gap + 2, height // 2, anchor="w",
+                             text=self._text, fill="#1f2329", font=self._font)
+
+        def _toggle(self, _event=None):
+            try:
+                self._var.set(not bool(self._var.get()))
+            except Exception:
+                pass
+
+    class RoundedButton(tk.Canvas):
+        """圆角按钮：Canvas 画底 + 文字，接口对齐 tk.Button 的常用子集。
+
+        只实现项目里真正用到的 configure(text=..., state=...) / pack / bind，
+        避免为了圆角把整套按钮逻辑推倒重来。
+        """
+
+        def __init__(self, parent, text, command, font, fill, fg, hover,
+                     parent_bg, disabled_fill="#eef0f3", disabled_fg="#9aa3af",
+                     radius=8, padx=26, pady=9, state="normal"):
+            super().__init__(parent, bg=parent_bg, highlightthickness=0, bd=0,
+                             cursor="hand2")
+            self._text = text
+            self._command = command
+            self._font = font
+            self._fill = fill
+            self._fg = fg
+            self._hover = hover
+            self._parent_bg = parent_bg
+            self._disabled_fill = disabled_fill
+            self._disabled_fg = disabled_fg
+            self._radius = radius
+            self._padx = padx
+            self._pady = pady
+            self._state = state
+            self._hovering = False
+            self.bind("<Enter>", self._on_enter)
+            self.bind("<Leave>", self._on_leave)
+            self.bind("<ButtonRelease-1>", self._on_click)
+            self._render()
+
+        def _measure(self):
+            import tkinter.font as tkfont
+            f = tkfont.Font(font=self._font)
+            return (f.measure(self._text) + self._padx * 2,
+                    f.metrics("linespace") + self._pady * 2)
+
+        def _render(self):
+            width, height = self._measure()
+            super().configure(width=width, height=height)
+            self.delete("all")
+            normal = self._state == "normal"
+            fill = (self._hover if self._hovering else self._fill) if normal else self._disabled_fill
+            fg = self._fg if normal else self._disabled_fg
+            round_rect(self, 0, 0, width, height, self._radius, fill)
+            self.create_text(width // 2, height // 2, text=self._text,
+                             fill=fg, font=self._font)
+
+        def configure(self, **kwargs):
+            redraw = False
+            if "text" in kwargs:
+                self._text = kwargs.pop("text")
+                redraw = True
+            if "state" in kwargs:
+                self._state = kwargs.pop("state")
+                redraw = True
+            if "command" in kwargs:
+                self._command = kwargs.pop("command")
+            if kwargs:
+                super().configure(**kwargs)
+            if redraw:
+                self._render()
+
+        config = configure
+
+        def _on_enter(self, _event):
+            self._hovering = True
+            if self._state == "normal":
+                self._render()
+
+        def _on_leave(self, _event):
+            self._hovering = False
+            if self._state == "normal":
+                self._render()
+
+        def _on_click(self, _event):
+            if self._state == "normal" and self._command:
+                self._command()
+
     style = ttk.Style()
     try:
         style.theme_use("clam")
@@ -463,211 +613,110 @@ def gui_mode() -> int:
     style.configure("TFrame", background=BG)
     style.configure("TLabel", background=BG, foreground=FG)
     style.configure("Sub.TLabel", background=BG, foreground=SUB)
-    style.configure("TCheckbutton", background=BG, foreground=FG)
+    # 卡片内的控件必须是白底，否则 ttk 会在白卡片上糊一块浅灰，看着像脏点
+    style.configure("Card.TLabel", background=WHITE, foreground=FG)
+    style.configure("CardSub.TLabel", background=WHITE, foreground=SUB)
+    style.configure("Check.TCheckbutton", background=WHITE, foreground=FG)
+    style.map("Check.TCheckbutton",
+              background=[("active", WHITE)],
+              foreground=[("active", FG)])
     style.configure("TButton", padding=px(4))
 
     # 字号用「磅」而不是像素：tk 的 scaling 会按 DPI 自动换算，
     # 如果用像素值再乘 scale 就会二次放大，字会大得离谱（实测踩过坑）。
-    font_title = ("Microsoft YaHei", 13, "bold")
+    font_title = ("Microsoft YaHei", 15, "bold")
+    font_section = ("Microsoft YaHei", 10, "bold")
     font_body = ("Microsoft YaHei", 9)
     font_small = ("Microsoft YaHei", 8)
     font_bold = ("Microsoft YaHei", 9, "bold")
     font_mono = ("Consolas", 8)
+    font_button = ("Microsoft YaHei", 11, "bold")
 
-    # ---------------------------------------------------------------- 顶部：鲸鱼娘 + 标题
-    header = tk.Frame(root, bg=BG)
-    header.pack(fill="x", padx=px(14), pady=(px(10), 0))
+    CARD_CANVASES = []   # (canvas, inner, pad)：布局收尾时统一回算高度
 
-    # 鲸鱼娘卡片：圆角深蓝底 + 头像 + 台词气泡，做成一个整体不至于「贴图感」
-    card = tk.Frame(header, bg=CARD_BG, highlightthickness=1, highlightbackground=CARD_LINE)
-    card.pack(side="left", padx=(0, px(12)))
-    whale_label = tk.Label(card, bg=CARD_BG, bd=0, cursor="hand2")
-    whale_label.pack(side="left", padx=px(6), pady=px(6))
-    # 注意：点击绑定的代码必须写在 cycle_mascot 定义之后，
-    # 否则 Python 会报 UnboundLocalError（实测踩过坑）。
+    def card(parent, title, subtitle=None, expand=False):
+        """一张白色圆角卡片：Canvas 画圆角底和描边，内容用内嵌 frame。"""
+        pad = px(14)
+        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0, bd=0)
+        if expand:
+            canvas.pack(fill="both", expand=True, padx=px(14), pady=(px(10), 0))
+            canvas.configure(height=px(150))
+        else:
+            canvas.pack(fill="x", padx=px(14), pady=(px(10), 0))
+        inner = tk.Frame(canvas, bg=WHITE)
+        item = canvas.create_window(pad, pad, window=inner, anchor="nw")
+        canvas._card_inner = inner          # 方便自检脚本按名字找卡片
 
-    bubble = tk.Label(card, text="", bg=CARD_BG, fg=BUBBLE_FG, font=font_small,
-                      justify="left", wraplength=px(190), anchor="w")
-    bubble.pack(side="left", padx=(0, px(10)), pady=px(6))
+        def redraw(_event=None):
+            w = canvas.winfo_width()
+            h = canvas.winfo_height()
+            if w <= 4 or h <= 4:
+                return
+            canvas.delete("cardbg")
+            round_rect(canvas, 1, 1, w - 2, h - 2, px(10), WHITE, LINE)
+            for tag_id in canvas.find_withtag("cardbg"):
+                canvas.tag_lower(tag_id)
 
-    title_box = tk.Frame(header, bg=BG)
-    title_box.pack(side="left", anchor="w")
-    tk.Label(title_box, text="腾讯文档收集表自动填写工具", bg=BG, fg=ACCENT,
+        def on_inner(_event=None):
+            if not expand:
+                want = inner.winfo_reqheight() + pad * 2
+                if canvas.winfo_height() != want:
+                    canvas.configure(height=want)
+
+        def on_canvas(_event=None):
+            w = canvas.winfo_width()
+            h = canvas.winfo_height()
+            canvas.coords(item, pad, pad)
+            canvas.itemconfigure(item, width=max(1, w - pad * 2))
+            if expand:
+                canvas.itemconfigure(item, height=max(1, h - pad * 2))
+            redraw()
+
+        CARD_CANVASES.append((canvas, inner, pad))
+        inner.bind("<Configure>", on_inner)
+        canvas.bind("<Configure>", on_canvas)
+        # 先给一个初始高度，避免首帧闪一下
+        canvas.configure(height=inner.winfo_reqheight() + pad * 2)
+
+        head = tk.Frame(inner, bg=WHITE)
+        head.pack(fill="x")
+        tk.Label(head, text=title, bg=WHITE, fg=FG,
+                 font=font_section).pack(side="left", anchor="w")
+        if subtitle:
+            tk.Label(head, text=subtitle, bg=WHITE, fg=SUB,
+                     font=font_small).pack(side="left", anchor="w", padx=(px(10), 0))
+        return inner
+
+    # ---------------------------------------------------------------- 顶部标题栏
+    tk.Frame(root, bg=ACCENT, height=px(3)).pack(fill="x")
+    header = tk.Frame(root, bg=WHITE)
+    header.pack(fill="x")
+    title_row = tk.Frame(header, bg=WHITE)
+    title_row.pack(fill="x", padx=px(16), pady=(px(12), px(10)))
+    title_col = tk.Frame(title_row, bg=WHITE)
+    title_col.pack(side="left")
+    tk.Label(title_col, text="收集表自动填写工具", bg=WHITE, fg=FG,
              font=font_title).pack(anchor="w")
-    tk.Label(title_box, text="作者 沐风BG4LCN   Q 1796824384    仅供学习交流，禁止商业活动",
-             bg=BG, fg=SUB, font=font_small).pack(anchor="w")
+    tk.Label(title_col, text="作者 沐风BG4LCN    Q 1796824384    仅供学习交流，禁止商业活动",
+             bg=WHITE, fg=SUB, font=font_small).pack(anchor="w", pady=(px(3), 0))
+    tk.Label(title_row, text="v" + APP_VERSION, bg=WHITE, fg=ACCENT,
+             font=font_bold).pack(side="right", anchor="n")
+    tk.Frame(root, bg=LINE, height=1).pack(fill="x")
 
-    def import_mascot():
-        """选一张图当吉祥物：自动裁留白 + 圆角卡片，存进 whale 目录并立即生效。"""
-        try:
-            from tkinter import filedialog
-            path = filedialog.askopenfilename(
-                title="选择吉祥物图片（png / gif / jpg）",
-                filetypes=[("图片", "*.png *.gif *.jpg *.jpeg *.webp"), ("所有文件", "*.*")])
-            if not path:
-                return
-            from PIL import Image as _Image
-            folder = WHALE_CUSTOM_DIRS[0]
-            os.makedirs(folder, exist_ok=True)
-            target = os.path.join(folder, "mascot" + os.path.splitext(path)[1].lower())
-            with _Image.open(path) as im:
-                frames = []
-                try:
-                    while True:
-                        frames.append(im.convert("RGBA").copy())
-                        im.seek(im.tell() + 1)
-                except EOFError:
-                    pass
-            if len(frames) == 1:
-                tiled = mascot_tile(frames[0], box=WHALE_BOX * 2, box_h=WHALE_BOX_H * 2)
-                tiled.save(target)
-            else:
-                # 多帧（gif）：逐帧美化后用一张横向精灵图存下来，简单可靠
-                tiles = [mascot_tile(f, box=WHALE_BOX * 2, box_h=WHALE_BOX_H * 2) for f in frames]
-                w, h = tiles[0].size
-                sheet = _Image.new("RGBA", (w * len(tiles), h), (0, 0, 0, 0))
-                for i, t in enumerate(tiles):
-                    sheet.paste(t, (i * w, 0), t)
-                sheet.save(target)
-            setup_whale()
-            bubble.configure(text="新形象收到！我很喜欢～")
-            append_log("已导入自定义形象：{}".format(os.path.basename(path)))
-        except Exception as exc:
-            append_log("导入形象失败：{}".format(exc))
-            try:
-                messagebox.showerror("导入失败", str(exc))
-            except Exception:
-                pass
-
-    tk.Button(title_box, text="导入形象", font=font_small, bg="#2b2f45", fg="#c9d4ff",
-              activebackground="#3a3f5c", activeforeground="#ffffff", relief="flat",
-              padx=px(8), pady=px(1), cursor="hand2",
-              command=import_mascot).pack(anchor="w", pady=(px(4), 0))
-
-    # 鲸鱼娘动画（眨眼的那个）：优先用用户自定义图，否则用内置绘制
-    whale_state = {"frames": [], "tk_frames": [], "index": 0}
-
-    def setup_whale():
-        _console_debug("setup_whale 开始")
-        frames = []
-        try:
-            frames = load_custom_whale_images()
-        except Exception as exc:
-            _console_debug("加载自定义形象失败：%r" % (exc,))
-        whale_state["using_custom"] = bool(frames)
-        if not frames:
-            # 只有在「内置资源也读不到、用户目录也没有」这种异常情况下，
-            # 才退回代码绘制的鲸鱼。正常发布包里一定有立绘，走不到这里。
-            _console_debug("内置资源与用户目录都没有形象，回退代码绘制形象")
-            whale_state["used_drawn"] = True
-            try:
-                frames = whale_frames(px(84))
-            except Exception as exc:
-                _console_debug("绘制形象生成失败：%r" % (exc,))
-                return
-        whale_state["frames"] = frames
-        for pil_image, _ in frames:
-            try:
-                from PIL import ImageTk
-                whale_state["tk_frames"].append(ImageTk.PhotoImage(pil_image))
-            except Exception:
-                whale_state["tk_frames"].append(None)
-        _console_debug("setup_whale 生成 %d 帧（using_custom=%s）" % (
-            len(whale_state["tk_frames"]), whale_state.get("using_custom")))
-        # 自检用：把首帧导出来，确认显示的到底是立绘还是备用图形
-        if os.environ.get("AUTOFILL_DUMP_MASCOT") and whale_state["frames"]:
-            try:
-                whale_state["frames"][0][0].save(os.environ["AUTOFILL_DUMP_MASCOT"])
-                _console_debug("已导出首帧到 %s" % os.environ["AUTOFILL_DUMP_MASCOT"])
-            except Exception as _exc:
-                _console_debug("导出首帧失败：%r" % (_exc,))
-        if whale_state["tk_frames"] and whale_state["tk_frames"][0] is not None:
-            whale_label.configure(image=whale_state["tk_frames"][0])
-            whale_label.image = whale_state["tk_frames"][0]
-
-    def show_frame(index=None):
-        """切到指定帧（不传则下一帧），并刷新台词。"""
-        frames = whale_state["tk_frames"]
-        if not frames:
-            return
-        if index is None:
-            index = (whale_state["index"] + 1) % len(frames)
-        whale_state["index"] = index % len(frames)
-        image = frames[whale_state["index"]]
-        if image is not None:
-            try:
-                whale_label.configure(image=image)
-                whale_label.image = image          # 防止被 tk 回收
-            except Exception:
-                pass
-
-    def schedule_next():
-        """按当前帧的停留时长安排下一帧；手动切换时用 after_cancel 打断重排。"""
-        frames = whale_state["frames"]
-        delay = frames[whale_state["index"]][1] if frames else 250
-        try:
-            whale_state["timer"] = root.after(delay, animate_whale)
-        except Exception:
-            whale_state["timer"] = None
-
-    # 台词冷却：每 N 帧才换一句。实测每帧都换会快到看不清（用户反馈过），
-    # 4 帧 x 3 秒 ≈ 12 秒一句，刚好够读完。
-    LINE_EVERY_FRAMES = 4
-
-    def animate_whale():
-        whale_state["manual"] = False
-        show_frame()
-        whale_state["line_tick"] = whale_state.get("line_tick", 0) + 1
-        if whale_state["line_tick"] >= LINE_EVERY_FRAMES:
-            whale_state["line_tick"] = 0
-            kind = whale_state.get("line_kind", "idle")
-            try:
-                bubble.configure(text=mascot_line(kind))
-            except Exception:
-                pass
-        schedule_next()
-
-    def cycle_mascot(_event=None):
-        """点击吉祥物：立即切到下一个形象，并重新计时。"""
-        timer = whale_state.get("timer")
-        if timer:
-            try:
-                root.after_cancel(timer)
-            except Exception:
-                pass
-        show_frame()
-        whale_state["line_tick"] = 0
-        try:
-            bubble.configure(text=mascot_line(whale_state.get("line_kind", "idle")))
-        except Exception:
-            pass
-        schedule_next()
-
-    # 点击吉祥物 = 手动切到下一个形象（多张图轮播时很方便）
-    whale_label.bind("<Button-1>", cycle_mascot)
-
-    try:
-        setup_whale()
-    except Exception as exc:
-        _console_debug("setup_whale 失败：%r" % (exc,))
-
-    body = ttk.Frame(root)
     # 底部按钮条先 pack（side="bottom"）：pack 是「先到先得」，先占位的控件不会被
-    # 后面 expand 的区域挤掉。这样即使窗口被压到比内容矮，“开始填写”也始终在可视区。
-    bottom = ttk.Frame(root)
-    bottom.pack(side="bottom", fill="x", padx=px(14), pady=(px(8), px(12)))
-    body.pack(fill="both", expand=True, padx=px(14), pady=(px(8), 0))
+    # 后面 expand 的内容区挤掉，窗口再矮「开始自动填写」也在可视区。
+    bottom = tk.Frame(root, bg=WHITE)
+    bottom.pack(side="bottom", fill="x")
+    tk.Frame(root, bg=LINE, height=1).pack(side="bottom", fill="x")
 
-    # ---------------------------------------------------------------- 左：输入
-    left = ttk.Frame(body)
-    left.pack(side="left", fill="y")
+    content = tk.Frame(root, bg=BG)
+    content.pack(fill="both", expand=True, pady=(0, px(10)))
 
-    ttk.Label(left, text="要填写的信息", font=font_bold).grid(
-        row=0, column=0, columnspan=3, sticky="w", pady=(0, px(2)))
-    # 留空即跳过：这条提示必须写在页面上，否则用户会以为五个都得填
-    ttk.Label(left, text="留空的字段不会被识别，也不会去填写",
-              style="Sub.TLabel", font=font_small).grid(
-        row=1, column=0, columnspan=3, sticky="w", pady=(0, px(6)))
+    # ---------------------------------------------------------------- 卡片一：信息
+    info_card = card(content, "要填写的信息", "留空的字段不会被识别，也不会去填写")
+    form = tk.Frame(info_card, bg=WHITE)
+    form.pack(fill="x", pady=(px(10), 0))
+    form.columnconfigure(1, weight=1)
 
     inputs = [
         ("cn", "CN / 昵称", "选填"),
@@ -677,52 +726,65 @@ def gui_mode() -> int:
         ("qq", "QQ号", "纯数字，≥5 位"),
     ]
     entries = {}
-    for index, (key, title, hint) in enumerate(inputs, start=2):
-        ttk.Label(left, text=title, font=font_body).grid(
-            row=index, column=0, sticky="w", pady=px(5))
-        entry = tk.Entry(left, font=font_body, width=24, bg=BG2, fg=FG,
+    for index, (key, title, hint) in enumerate(inputs):
+        tk.Label(form, text=title, bg=WHITE, fg=FG, font=font_body,
+                 width=9, anchor="w").grid(row=index, column=0, sticky="w", pady=px(4))
+        entry = tk.Entry(form, font=font_body, width=26, bg=BG2, fg=FG,
                          insertbackground=FG, relief="flat", highlightthickness=1,
-                         highlightbackground="#3d4046", highlightcolor=ACCENT)
-        entry.grid(row=index, column=1, sticky="w", pady=px(5), padx=(px(10), 0), ipady=px(3))
+                         highlightbackground=LINE, highlightcolor=ACCENT)
+        entry.grid(row=index, column=1, sticky="we", pady=px(4),
+                   padx=(0, px(12)), ipady=px(3))
         entries[key] = entry
-        ttk.Label(left, text=hint, style="Sub.TLabel", font=font_small).grid(
-            row=index, column=2, sticky="w", padx=(px(8), 0))
+        tk.Label(form, text=hint, bg=WHITE, fg=SUB, font=font_small,
+                 anchor="w").grid(row=index, column=2, sticky="w")
+
+    # ---------------------------------------------------------------- 卡片二：选项
+    opt_card = card(content, "选项")
+    opt_box = tk.Frame(opt_card, bg=WHITE)
+    opt_box.pack(fill="x", pady=(px(8), 0))
+
+    def check(parent, text, variable):
+        return RoundedCheck(parent, text, variable, font_body, parent_bg=WHITE,
+                            accent=ACCENT, border="#c7ccd4")
 
     auto_submit = tk.BooleanVar(value=False)
-    ttk.Checkbutton(left, text="填完后自动点击“提交”", variable=auto_submit).grid(
-        row=len(inputs) + 2, column=0, columnspan=3, sticky="w", pady=(px(10), 0))
+    check(opt_box, "填完后自动点击“提交”", auto_submit).pack(anchor="w")
 
     # 写入方式：v1.1.8 起默认「后端直接键入」（SendInput，不碰剪贴板），
     # 只有用户主动取消勾选才退回剪贴板粘贴。选项记在 settings.json（键名 direct_input）。
     ui_settings = _load_ui_settings()
     mini_program = tk.BooleanVar(value=bool(ui_settings.get("miniprogram", False)))
-    ttk.Checkbutton(left, text="即将填写的表单是小程序形式（选错会导致填写失败）",
-                    variable=mini_program).grid(
-        row=len(inputs) + 3, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
+    check(opt_box, "即将填写的表单是小程序形式（选错会导致填写失败）",
+          mini_program).pack(anchor="w", pady=(px(4), 0))
 
     direct_input = tk.BooleanVar(value=bool(ui_settings.get("direct_input", True)))
-    ttk.Checkbutton(left, text="后端直接键入（不碰剪贴板，推荐；取消则退回剪贴板粘贴）",
-                    variable=direct_input).grid(
-        row=len(inputs) + 4, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
+    check(opt_box, "后端直接键入（不碰剪贴板，推荐；取消则退回剪贴板粘贴）",
+          direct_input).pack(anchor="w", pady=(px(4), 0))
 
-    # ---------------------------------------------------------------- 状态行
-    status = tk.Label(root, text="", bg=BG, fg=ERR_COLOR, font=font_body,
-                      anchor="w", justify="left", wraplength=px(820))
-    status.pack(fill="x", padx=px(14), pady=(px(6), 0))
-
-    # ---------------------------------------------------------------- 日志区
-    log_frame = ttk.Frame(root)
-    log_frame.pack(fill="both", expand=True, padx=px(14), pady=(px(4), 0))
-    ttk.Label(log_frame, text="运行日志", font=font_bold).pack(anchor="w")
-    # 日志区：height 只给 4 行作为「最小可见高度」，靠 expand 占满剩余空间。
-    # 日志区给 7 行：窗口尺寸由 fit_window_to_content() 按内容自动放大，
-    # 不会再出现「固定高度把底部按钮顶出可视区」的老问题（height=14 那版踩过）。
-    log_box = tk.Text(log_frame, wrap="word", font=font_mono, bg="#16171a", fg="#d2d2d2",
-                      insertbackground=FG, relief="flat", height=7)
-    log_box.pack(fill="both", expand=True, pady=(px(4), 0))
-    for tag, color in (("ok", OK_COLOR), ("warn", WARN_COLOR), ("err", ERR_COLOR),
-                       ("info", "#d2d2d2"), ("whale", ACCENT)):
-        log_box.tag_configure(tag, foreground=color)
+    # ---------------------------------------------------------------- 卡片三：日志
+    # 日志卡用固定高度（8 行）而不是 expand：Canvas 里的 frame 不会把需求高度
+    # 传回窗口，用 expand 会让 fit_window_to_content 量不出真实高度、把日志卡切掉一半。
+    log_card = card(content, "运行日志")
+    status = tk.Label(log_card, text="", bg=WHITE, fg=ERR_COLOR, font=font_body,
+                      anchor="w", justify="left", wraplength=px(780))
+    status.pack(fill="x")
+    # 日志区 height 只给 6 行作为「最小可见高度」，靠 expand 占满剩余空间；
+    # 窗口尺寸由 fit_window_to_content() 按内容自动放大，不会把底部按钮顶出可视区。
+    log_box = tk.Text(log_card, wrap="word", font=font_mono, bg=LOG_BG, fg=LOG_FG,
+                      insertbackground=FG, relief="flat", height=8,
+                      highlightthickness=1, highlightbackground=LINE,
+                      highlightcolor=LINE, padx=px(8), pady=px(6))
+    log_box.pack(fill="x", pady=(px(6), 0))
+    # 日志按“结果类型”上色：步骤蓝、成功绿、警告琥珀、错误红、定位紫、分隔灰。
+    # 认颜色比读文字快，一眼就知道这批结果里有没有红行。
+    log_box.tag_configure("step", foreground="#1f57d0", font=("Consolas", 8, "bold"))
+    log_box.tag_configure("ok", foreground=OK_COLOR)
+    log_box.tag_configure("warn", foreground=WARN_COLOR)
+    log_box.tag_configure("err", foreground=ERR_COLOR)
+    log_box.tag_configure("field", foreground="#6b3fa0")
+    log_box.tag_configure("dim", foreground="#9aa3af")
+    log_box.tag_configure("info", foreground=LOG_FG)
+    log_box.tag_configure("whale", foreground=ACCENT)
     log_box.configure(state="disabled")
 
     _ANSI_RE = None
@@ -733,13 +795,21 @@ def gui_mode() -> int:
             import re as _re
             _ANSI_RE = _re.compile(r"\033\[\d+m")
         clean = _ANSI_RE.sub("", text)
+        # 判定顺序有讲究：错误 > 警告 > 成功 > 定位 > 步骤 > 普通，
+        # 一行里同时出现“成功”和“失败”时按更严重的那类着色。
         tag = "info"
-        if clean.startswith("[") or "失败" in clean or "错误" in clean or "异常" in clean:
+        if "失败" in clean or "错误" in clean or "异常" in clean or "出错" in clean:
             tag = "err"
-        if "已填写" in clean or "正常" in clean or "成功" in clean or "通过" in clean:
-            tag = "ok"
-        if "警告" in clean or "请确认" in clean or "提示" in clean or "未能" in clean:
+        elif "警告" in clean or "未能" in clean or "跳过" in clean or "请确认" in clean:
             tag = "warn"
+        elif "已填写" in clean or "成功" in clean or "通过" in clean or "正常" in clean:
+            tag = "ok"
+        elif "定位" in clean or "坐标" in clean:
+            tag = "field"
+        elif clean.startswith("[") and "/" in clean[:8]:
+            tag = "step"
+        elif clean.startswith("=") or "本次填写" in clean:
+            tag = "dim"
         try:
             log_box.configure(state="normal")
             log_box.insert("end", clean + "\n", tag)
@@ -815,11 +885,6 @@ def gui_mode() -> int:
                 pass
 
     def finish_run():
-        whale_state["line_kind"] = "ok"
-        try:
-            bubble.configure(text=mascot_line("ok"))
-        except Exception:
-            pass
         state["running"] = False
         start_button.configure(state="normal", text="开始自动填写")
         stop_button.configure(state="disabled")
@@ -849,11 +914,6 @@ def gui_mode() -> int:
         stop_button.configure(state="normal")
         for widget in entries.values():
             widget.configure(state="disabled")
-        whale_state["line_kind"] = "running"
-        try:
-            bubble.configure(text=mascot_line("running"))
-        except Exception:
-            pass
         append_log("=" * 60)
         filled_titles = [FIELD_TITLE[k] for k in FIELD_ORDER if values.get(k)]
         skipped_titles = [FIELD_TITLE[k] for k in FIELD_ORDER if not values.get(k)]
@@ -872,53 +932,43 @@ def gui_mode() -> int:
             pass
         os._exit(0)
 
-    start_button = tk.Button(bottom, text="开始自动填写", font=font_title,
-                             bg=ACCENT, fg="white", activebackground="#3d57d6",
-                             activeforeground="white", relief="flat",
-                             padx=px(22), pady=px(6), cursor="hand2", command=on_start)
+    btn_holder = tk.Frame(bottom, bg=WHITE)
+    btn_holder.pack(fill="x", padx=px(14), pady=px(10))
+    start_button = RoundedButton(btn_holder, "开始自动填写", on_start, font_button,
+                                 fill=ACCENT, fg="white", hover="#1f57d0",
+                                 parent_bg=WHITE, radius=px(9),
+                                 padx=px(30), pady=px(9))
     start_button.pack(side="left")
-    stop_button = tk.Button(bottom, text="紧急停止", font=font_body,
-                            bg="#3a3d42", fg=FG, activebackground="#4a4d52",
-                            activeforeground=FG, relief="flat", padx=px(16), pady=px(6),
-                            state="disabled", command=on_stop)
+    stop_button = RoundedButton(btn_holder, "紧急停止", on_stop, font_body,
+                                fill="#eef0f3", fg="#6b7280", hover="#e3e6ea",
+                                parent_bg=WHITE, radius=px(9),
+                                padx=px(18), pady=px(9), state="disabled")
     stop_button.pack(side="left", padx=px(10))
-    tk.Label(bottom, text="倒计时结束前请切到收集表页面；鼠标甩到左上角可中断",
-             bg=BG, fg=SUB, font=font_small).pack(side="left", padx=(px(10), 0))
+    tk.Label(btn_holder, text="倒计时结束前请切到收集表页面；鼠标甩到左上角可中断",
+             bg=WHITE, fg=SUB, font=font_small).pack(side="left", padx=(px(12), 0))
 
     def on_close():
         if state["running"] and not messagebox.askokcancel(
                 "确认退出", "自动填写正在执行，确定要退出吗？"):
             return
-        # 先取消挂起的定时器再退出，否则 tk 会在窗口销毁后触发回调并报
-        # "invalid command name ...animate_whale"（实测见过）
-        timer = whale_state.get("timer")
-        if timer:
-            try:
-                root.after_cancel(timer)
-            except Exception:
-                pass
         os._exit(0)
 
     root.protocol("WM_DELETE_WINDOW", on_close)
 
-    try:
-        bubble.configure(text=mascot_line("idle"))
-    except Exception:
-        pass
-    append_log("欢迎使用，我是你的鲸鱼娘助手。", )
+    append_log("欢迎使用收集表自动填写工具。")
     append_log("请填好信息后点“开始自动填写”；程序会自动识别深色/浅色页面、逐项填写并回读校验。")
-    # 形象来源必须说清楚，避免"以为程序不认自己的图"却看不到原因
-    if whale_state.get("using_custom"):
-        append_log("形象：已加载 {} 张立绘（每 3 秒轮换，点一下头像立即切换）".format(
-            len(whale_state.get("frames") or [])))
-    elif whale_state.get("used_drawn"):
-        append_log("形象：立绘资源缺失，暂用备用图形显示。")
-        append_log("      把 png/gif 放进 {} 即可，或点“导入形象”按钮选图。".format(
-            WHALE_CUSTOM_DIRS[0]))
     if abs(scale - 1.0) > 0.01:
         append_log("检测到屏幕缩放 {:.0f}%，界面已按此比例放大。".format(scale * 100))
+    # Canvas 里的 frame 不会把需求高度传回窗口，这里统一回算一次卡片高度，
+    # 再量窗口尺寸，否则日志卡会被压成一条。
+    for _cv, _inner, _pad in CARD_CANVASES:
+        try:
+            _inner.update_idletasks()
+            _cv.configure(height=_inner.winfo_reqheight() + _pad * 2)
+            _cv.itemconfigure(1, width=max(1, _cv.winfo_width() - _pad * 2))
+        except Exception:
+            pass
     fit_window_to_content(root, win_w, win_h, screen_w, screen_h)
-    animate_whale()
     _console_debug("界面构建完成，进入 mainloop")
     try:
         root.mainloop()
@@ -1013,7 +1063,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_NAME = "腾讯文档收集表自动填写工具"
-APP_VERSION = "1.1.8"
+APP_VERSION = "1.1.9"
 
 TESSERACT_MEMO_FILE = os.path.join(APP_DIR, "tesseract_path.txt")   # Tesseract 路径记忆
 UI_SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")           # 界面选项记忆（勾选框）
